@@ -63,6 +63,7 @@ def streamplot():
 CASES = {
     "plot 1M points": lambda: gplt.plot(_X, _NOISY),
     "scatter 100k coloured": lambda: gplt.scatter(_A[:100_000], _B[:100_000], c=_C[:100_000], s=3),
+    "scatter 1M coloured": lambda: gplt.scatter(_A, _B, c=_C),
     "hist 1M samples": lambda: gplt.hist(_A, bins=500),
     "bar 3k": lambda: gplt.bar(np.arange(3000), np.abs(_A[:3000])),
     "errorbar 2k": lambda: gplt.errorbar(_X[:2000], _NOISY[:2000], yerr=0.1, capsize=2),

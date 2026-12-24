@@ -284,6 +284,11 @@ class GPULinePlot:
         self.mouse_world: Optional[Tuple[float, float]] = None
         self._last_perf_t = time.perf_counter()
 
+        #: Whether the scene changed recently, and when that stops being true. See
+        #: :meth:`_track_motion`.
+        self._scene_moving = False
+        self._settle_at = 0.0
+
         self.effects = EffectManager(self)
         self._shim_cache: Dict[str, BaseLayer] = {}
         #: Last ``light_bg_mode`` value :meth:`_apply_background_mode` acted on. None means
@@ -2651,6 +2656,7 @@ class GPULinePlot:
             lod_keep_prob=prob,
             is_density=self.display_density,
             time=time.perf_counter(),
+            moving=self._scene_moving,
         )
 
         # 2. Draw using the new RendererManager (Modular Architecture)
@@ -2765,6 +2771,7 @@ class GPULinePlot:
             lod_keep_prob=prob,
             is_density=self.display_density,
             time=time.perf_counter(),
+            moving=True,
             capture_scale=float(max(capture_scale, 1.0)),
         )
 
@@ -2914,6 +2921,8 @@ class GPULinePlot:
                 self.cache.active = False
                 self.frame.dirty_scene = True
 
+            self._track_motion(t_now)
+
             need_render = (
                 not self.options.reactive_rendering
                 or self.frame.dirty_scene
@@ -2958,6 +2967,9 @@ class GPULinePlot:
 
             t_scene_start = time.perf_counter()
             if self.frame.dirty_scene or not self.effects.any_post_enabled():
+                for renderer in self.renderer_manager.renderers.values():
+                    if hasattr(renderer, "drew_reduced"):
+                        renderer.drew_reduced = False  # about what is on screen from here on
                 self.effects.begin_scene()
 
                 self.effects.draw_background()
@@ -3053,6 +3065,33 @@ class GPULinePlot:
                 self.frame.dirty_scene = True
 
         self.effects.shutdown()
+
+    #: How long the scene has to stay unchanged before it is redrawn at full detail, seconds.
+    _SETTLE_DELAY = 0.25
+
+    def _track_motion(self, now: float) -> None:
+        """Decide whether this iteration's frame is one of a series or the one that stays.
+
+        While the scene keeps changing -- a drag, a zoom, an animation, a slider -- frames are
+        drawn with ``RenderContext.moving`` set, which lets a line of millions of points use its
+        reduced form (:meth:`~glplot.renderers.polyline.PolylineRenderer._reduction`). Once
+        nothing has changed for :attr:`_SETTLE_DELAY` that is over, and if the picture on
+        screen was a reduced one it is drawn again, whole. It is then kept and reused by every
+        interface-only redraw, so full detail costs one frame and not one per mouse move.
+        """
+        if (
+            self.frame.dirty_scene
+            or self.interaction.drag_active
+            or self.interaction.right_drag_active
+            or self.cache.active
+        ):
+            self._scene_moving = True
+            self._settle_at = now + self._SETTLE_DELAY
+        elif self._scene_moving and now >= self._settle_at:
+            self._scene_moving = False
+            renderers = getattr(getattr(self, "renderer_manager", None), "renderers", None) or {}
+            if any(getattr(renderer, "drew_reduced", False) for renderer in renderers.values()):
+                self.frame.dirty_scene = True
 
     def _refinement_pending(self) -> bool:
         """Whether any renderer drew a reduced-quality frame and wants a full one.

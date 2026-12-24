@@ -3,11 +3,12 @@ from __future__ import annotations
 import ctypes as C
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import numpy as np
 from OpenGL.GL import *
 
+from ..utils.blending import is_order_independent
 from ..utils.gl_utils import link_program
 from ..utils.scale import forward as _scale_forward
 from ..utils.shaders import (
@@ -15,6 +16,7 @@ from ..utils.shaders import (
     WIDE_SEGMENT_INSTANCED_FS,
     WIDE_SEGMENT_INSTANCED_VS,
 )
+from .visible import CHUNK, LineEnvelope, chunk_bounds, visible_runs
 
 if TYPE_CHECKING:
     from ..core.context import RenderContext
@@ -29,8 +31,27 @@ class GLWideSegmentBuffers:
     vbo_inst: int = 0
     vbo_colors: int = 0  # per-segment (col0, col1) for a data-driven line; 0 when flat-coloured
     ebo: int = 0
-    instance_count: int = 0
-    stride: int = 1  # LOD decimation stride the current buffers were built at (1 = full detail)
+    instance_count: int = 0  # segments in the full line, vbo_inst holding one point more
+    # The reduced line for a zoomed-out view, next to the full one rather than in its place, so
+    # that moving between the two uploads nothing.
+    vbo_lod: int = 0
+    vbo_lod_colors: int = 0
+    lod_key: Any = None  # which reduction vbo_lod holds; see PolylineRenderer._reduction
+    lod_count: int = 0  # segments in it; 0 when that reduction leaves out too little to help
+    # Measured from the uploaded points on first use (renderers/visible.py).
+    chunks: Optional[np.ndarray] = None
+    envelope: Optional[LineEnvelope] = None
+    draws: int = 0  # how many times this upload has been drawn
+
+
+#: Width, in pixels, of the strip a stretch of the path has to fit in to be drawn as its
+#: extremes. The strokes are at least a pixel wide, so what this can move is the edge of one
+#: by an eighth of a pixel -- and only where no neighbouring stroke covers it.
+ENVELOPE_STRIP_PX = 0.125
+
+#: Up to this many segments in view, a line is drawn point by point whatever the zoom: that
+#: costs 2-4 ms, and there is nothing to gain from being clever about it.
+FULL_DETAIL_SEGMENTS = 400_000
 
 
 class PolylineRenderer:
@@ -80,6 +101,10 @@ class PolylineRenderer:
 
     def __init__(self, options: EngineOptions) -> None:
         self.options = options
+        #: Whether the last frame drew some line in its reduced form, and so owes one at full
+        #: detail once things stop moving. Cleared by the engine before each scene frame and
+        #: read by ``GPULinePlot._track_motion``.
+        self.drew_reduced = False
 
         self.prog = 0
         self.u_mvp = -1
@@ -173,21 +198,14 @@ class PolylineRenderer:
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices, GL_STATIC_DRAW)
 
-        # Per-instance segment buffer: [p0.x, p0.y, p1.x, p1.y]
+        # The points, once each. Segment i runs from point i to point i+1, so both ends are read
+        # from the same buffer, the second one point further on.
         vbo_inst = glGenBuffers(1)
         glBindBuffer(GL_ARRAY_BUFFER, vbo_inst)
         glBufferData(GL_ARRAY_BUFFER, 16, None, GL_STREAM_DRAW)  # Initial tiny allocation
-
-        stride = 4 * 4
-        # i_p0 (location 1)
-        glEnableVertexAttribArray(1)
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, C.c_void_p(0))
-        glVertexAttribDivisor(1, 1)
-
-        # i_p1 (location 2)
-        glEnableVertexAttribArray(2)
-        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, C.c_void_p(8))
-        glVertexAttribDivisor(2, 1)
+        for location in (1, 2):  # i_p0, i_p1
+            glEnableVertexAttribArray(location)
+            glVertexAttribDivisor(location, 1)
 
         # Per-segment colour pair (i_col0 @3, i_col1 @4). Only bound when the line carries a
         # per-vertex colour; otherwise the attributes stay disabled and u_use_vertex_color
@@ -196,14 +214,11 @@ class PolylineRenderer:
         if getattr(layer, "colors", None) is not None:
             vbo_colors = glGenBuffers(1)
             glBindBuffer(GL_ARRAY_BUFFER, vbo_colors)
-            glBufferData(GL_ARRAY_BUFFER, 32, None, GL_STREAM_DRAW)  # (col0[4], col1[4])
-            col_stride = 8 * 4
-            glEnableVertexAttribArray(3)
-            glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, col_stride, C.c_void_p(0))
-            glVertexAttribDivisor(3, 1)
-            glEnableVertexAttribArray(4)
-            glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, col_stride, C.c_void_p(16))
-            glVertexAttribDivisor(4, 1)
+            glBufferData(GL_ARRAY_BUFFER, 32, None, GL_STREAM_DRAW)
+            for location in (3, 4):
+                glEnableVertexAttribArray(location)
+                glVertexAttribDivisor(location, 1)
+        self._aim(vbo_inst, vbo_colors, 0)
 
         glBindVertexArray(0)
         return GLWideSegmentBuffers(
@@ -214,6 +229,21 @@ class PolylineRenderer:
             ebo=ebo,
             instance_count=0,
         )
+
+    @staticmethod
+    def _aim(points: int, colors: int, first: int) -> None:
+        """Point the bound VAO's instance attributes at segment ``first`` of a buffer pair.
+
+        Core 3.3 has no base instance for an instanced draw, so starting part-way along means
+        moving the pointers.
+        """
+        glBindBuffer(GL_ARRAY_BUFFER, points)
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 8, C.c_void_p(8 * first))
+        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8, C.c_void_p(8 * (first + 1)))
+        if colors:
+            glBindBuffer(GL_ARRAY_BUFFER, colors)
+            glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 16, C.c_void_p(16 * first))
+            glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, 16, C.c_void_p(16 * (first + 1)))
 
     def _decimated_indices(self, n: int, stride: int) -> np.ndarray:
         """Indices kept at ``stride`` (every k-th point), always including the last point.
@@ -228,67 +258,176 @@ class PolylineRenderer:
             idx = np.append(idx, n - 1)
         return idx
 
-    def update_gpu_data(
-        self, layer: PolylineLayer, bufs: GLWideSegmentBuffers, stride: int = 1
-    ) -> None:
-        if layer.pts is None or len(layer.pts) < 2:
-            bufs.instance_count = 0
-            bufs.stride = stride
-            layer.dirty.gpu_dirty = False
-            return
-
-        # LOD: keep every ``stride``-th point. A polyline zoomed far out has thousands of
-        # points landing on a handful of pixels; drawing them all costs vertex + setup work
-        # (and overdraw) that grows as you zoom out, for a picture the extra points do not
-        # change. Decimating keeps the drawn count proportional to on-screen detail.
+    def _gpu_points(self, layer: PolylineLayer) -> np.ndarray:
+        """The points as the shader sees them: ``layer.pts``, through the axis scales."""
         # `layer.pts` itself is never touched -- it is the Data panel's and CSV export's
         # single source of raw truth -- so a log axis transforms a throwaway copy here, at
-        # upload time. Non-positive values become NaN, which `nansum` above and the GPU both
+        # upload time. Non-positive values become NaN, which `nansum` below and the GPU both
         # already treat as a legitimate line gap (a pole in 1/x, a missing sample).
         scale_x = getattr(self.options, "axis_scale_x", "linear")
         scale_y = getattr(self.options, "axis_scale_y", "linear")
         if scale_x == "linear" and scale_y == "linear":
-            pts_full = np.ascontiguousarray(layer.pts, dtype=np.float32)
-        else:
-            params_x = getattr(self.options, "axis_scale_params_x", None)
-            params_y = getattr(self.options, "axis_scale_params_y", None)
-            pts_full = np.column_stack(
-                [
-                    _scale_forward(layer.pts[:, 0], scale_x, params_x),
-                    _scale_forward(layer.pts[:, 1], scale_y, params_y),
-                ]
-            ).astype(np.float32)
-        n = len(pts_full)
-        idx = self._decimated_indices(n, stride)
-        pts = pts_full[idx]
+            return np.ascontiguousarray(layer.pts, dtype=np.float32)
+        params_x = getattr(self.options, "axis_scale_params_x", None)
+        params_y = getattr(self.options, "axis_scale_params_y", None)
+        return np.column_stack(
+            [
+                _scale_forward(layer.pts[:, 0], scale_x, params_x),
+                _scale_forward(layer.pts[:, 1], scale_y, params_y),
+            ]
+        ).astype(np.float32)
 
-        segs = np.empty((len(pts) - 1, 4), dtype=np.float32)
-        segs[:, 0:2] = pts[:-1]
-        segs[:, 2:4] = pts[1:]
-
-        glBindBuffer(GL_ARRAY_BUFFER, bufs.vbo_inst)
-        # Buffer Orphaning for performance
-        glBufferData(GL_ARRAY_BUFFER, segs.nbytes, None, GL_STREAM_DRAW)
-        glBufferSubData(GL_ARRAY_BUFFER, 0, segs.nbytes, segs)
-
-        # Per-segment colours: each segment interpolates from its start vertex's colour to its
-        # end vertex's, so segment i carries (colors[i], colors[i+1]). Uploaded only when the
-        # line is data-coloured and the colour buffer exists (see _create_buffers).
+    @staticmethod
+    def _vertex_colors(layer: PolylineLayer) -> Optional[np.ndarray]:
+        """Per-vertex RGBA as float32, or None when the line has none that fit its points."""
         colors = getattr(layer, "colors", None)
-        if colors is not None and bufs.vbo_colors:
-            cols = np.ascontiguousarray(colors, dtype=np.float32)
-            if cols.ndim == 2 and cols.shape[0] == n and cols.shape[1] == 4:
-                cols = cols[idx]
-                seg_cols = np.empty((len(pts) - 1, 8), dtype=np.float32)
-                seg_cols[:, 0:4] = cols[:-1]
-                seg_cols[:, 4:8] = cols[1:]
-                glBindBuffer(GL_ARRAY_BUFFER, bufs.vbo_colors)
-                glBufferData(GL_ARRAY_BUFFER, seg_cols.nbytes, None, GL_STREAM_DRAW)
-                glBufferSubData(GL_ARRAY_BUFFER, 0, seg_cols.nbytes, seg_cols)
+        if colors is None:
+            return None
+        cols = np.ascontiguousarray(colors, dtype=np.float32)
+        return cols if cols.ndim == 2 and cols.shape == (len(layer.pts), 4) else None
 
-        bufs.instance_count = len(segs)
-        bufs.stride = stride
+    @staticmethod
+    def _fill(buffer: int, data: np.ndarray) -> None:
+        glBindBuffer(GL_ARRAY_BUFFER, buffer)
+        # Buffer Orphaning for performance
+        glBufferData(GL_ARRAY_BUFFER, data.nbytes, None, GL_STREAM_DRAW)
+        glBufferSubData(GL_ARRAY_BUFFER, 0, data.nbytes, data)
+
+    def update_gpu_data(self, layer: PolylineLayer, bufs: GLWideSegmentBuffers) -> None:
+        """Upload the whole line. Reductions of it are made on demand by :meth:`_ensure_lod`."""
+        bufs.lod_key, bufs.lod_count = None, 0
+        bufs.chunks = bufs.envelope = None
+        bufs.draws = 0
         layer.dirty.gpu_dirty = False
+        if layer.pts is None or len(layer.pts) < 2:
+            bufs.instance_count = 0
+            return
+        self._fill(bufs.vbo_inst, self._gpu_points(layer))
+        # Each segment interpolates from its start vertex's colour to its end vertex's.
+        # Uploaded only when the line is data-coloured and the colour buffer exists (see
+        # _create_buffers).
+        colors = self._vertex_colors(layer) if bufs.vbo_colors else None
+        if colors is not None:
+            self._fill(bufs.vbo_colors, colors)
+        bufs.instance_count = len(layer.pts) - 1
+
+    def _in_view(
+        self, layer: PolylineLayer, bufs: GLWideSegmentBuffers, ctx: RenderContext
+    ) -> List[Tuple[int, int]]:
+        """``(first segment, count)`` of each stretch of the full line reaching into the window."""
+        everything = [(0, bufs.instance_count)]
+        # The clip planes are what makes a segment outside the window invisible; and the first
+        # draw of an upload goes without, or data replaced every frame would pay for bounds
+        # it never uses twice.
+        if bufs.instance_count < 4 * CHUNK or bufs.draws < 2 or not glIsEnabled(GL_CLIP_DISTANCE0):
+            return everything
+        if bufs.chunks is None:
+            bufs.chunks = chunk_bounds(self._gpu_points(layer), joined=True)
+        runs = visible_runs(bufs.chunks, bufs.instance_count, ctx.window_world, layer.translation)
+        return everything if runs is None else runs
+
+    def _is_solid(self, layer: PolylineLayer, ctx: RenderContext) -> bool:
+        """Whether the line paints one opaque colour, however often it crosses a pixel.
+
+        Then only *which* pixels it touches matters, and that is what :class:`LineEnvelope`
+        preserves. A translucent line darkens where it overlaps itself, so how many points
+        go through a pixel is part of its picture.
+        """
+        color = layer.style.color if layer.style.color is not None else (0.0, 0.0, 0.0, 1.0)
+        alpha = (
+            ctx.global_alpha * layer.style.alpha * self.options.visual.overrides.alpha_multiplier
+        )
+        return (
+            getattr(layer, "colors", None) is None
+            and float(color[3]) * float(alpha) >= 1.0
+            and not is_order_independent(getattr(self.options, "blend_mode", None))
+        )
+
+    def _reduction(
+        self, layer: PolylineLayer, ctx: RenderContext, visible: int, *, solid: bool
+    ) -> Any:
+        """Which reduced line this view calls for: a key for :meth:`_ensure_lod`, or None.
+
+        ``("envelope", i, j)`` for a solid line, at 2**i by 2**j pixels per world unit, and only
+        while things are moving: at rest it is drawn whole. Not on the first draw of an upload
+        either, so that data replaced every frame never pays for an envelope it uses once.
+        ``("stride", k)``, every k-th point, for a line whose overlaps show.
+        Both change only when the zoom crosses an octave, so panning uploads nothing.
+        """
+        if solid and (not ctx.moving or layer._gl.draws < 2):
+            return None
+        stride = self._lod_stride(layer, ctx)
+        if not solid:
+            return ("stride", stride) if stride > 1 else None
+        if not getattr(self.options, "lod_enabled", True):
+            return None
+        if stride == 1 and visible <= FULL_DETAIL_SEGMENTS:
+            return None
+        left, right, bottom, top = ctx.window_world
+        px_per_x = ctx.fb_width / max(right - left, 1e-300)
+        px_per_y = ctx.fb_height / max(top - bottom, 1e-300)
+        if not (math.isfinite(px_per_x) and math.isfinite(px_per_y)):
+            return None
+        return ("envelope", math.ceil(math.log2(px_per_x)), math.ceil(math.log2(px_per_y)))
+
+    def _ensure_lod(self, layer: PolylineLayer, bufs: GLWideSegmentBuffers, key: Any) -> bool:
+        """Have ``bufs.vbo_lod`` hold reduction ``key``; False when it would not be smaller."""
+        if bufs.lod_key == key:
+            return bufs.lod_count > 0
+        bufs.lod_key, bufs.lod_count = key, 0
+        points = self._gpu_points(layer)
+        if key[0] == "stride":
+            keep = self._decimated_indices(len(points), key[1])
+        else:
+            zoom = (2.0 ** key[1], 2.0 ** key[2], ENVELOPE_STRIP_PX)
+            if not LineEnvelope.can_help(points, *zoom):
+                return False
+            if bufs.envelope is None:
+                bufs.envelope = LineEnvelope(points)
+            keep = bufs.envelope.indices(*zoom)
+        if keep is None:
+            return False
+        if not bufs.vbo_lod:
+            bufs.vbo_lod = int(glGenBuffers(1))
+        self._fill(bufs.vbo_lod, points[keep])
+        colors = self._vertex_colors(layer) if bufs.vbo_colors else None
+        if colors is not None:
+            if not bufs.vbo_lod_colors:
+                bufs.vbo_lod_colors = int(glGenBuffers(1))
+            self._fill(bufs.vbo_lod_colors, colors[keep])
+        bufs.lod_count = len(keep) - 1
+        return True
+
+    def _plan(
+        self, layer: PolylineLayer, ctx: RenderContext, *, solid: bool
+    ) -> Tuple[bool, List[Tuple[int, int]]]:
+        """What to submit: ``(from the reduced line?, [(first segment, count), ...])``."""
+        bufs = layer._gl
+        if layer.dirty.gpu_dirty:
+            self.update_gpu_data(layer, bufs)
+        bufs.draws += 1
+        runs = self._in_view(layer, bufs, ctx)
+        key = self._reduction(layer, ctx, sum(count for _, count in runs), solid=solid)
+        if key is not None and self._ensure_lod(layer, bufs, key):
+            self.drew_reduced = self.drew_reduced or solid
+            return True, [(0, bufs.lod_count)]
+        return False, runs
+
+    def _submit(
+        self, bufs: GLWideSegmentBuffers, reduced: bool, runs: List[Tuple[int, int]]
+    ) -> None:
+        """Draw the planned segments. The program, uniforms and VAO are already bound."""
+        moved = False
+        for first, count in runs:
+            if reduced:
+                self._aim(bufs.vbo_lod, bufs.vbo_lod_colors, first)
+                moved = True
+            elif first or moved:
+                self._aim(bufs.vbo_inst, bufs.vbo_colors, first)
+                moved = True
+            glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, C.c_void_p(0), count)
+        if moved:  # leave the VAO describing the full line, as every other user of it expects
+            self._aim(bufs.vbo_inst, bufs.vbo_colors, 0)
 
     @staticmethod
     def _sample_step(n: int) -> int:
@@ -363,12 +502,7 @@ class PolylineRenderer:
             layer._gl = self._create_buffers(layer)
             layer.dirty.gpu_dirty = True
 
-        # Zoom-adaptive LOD: rebuild the segment buffers at a coarser stride when the line is
-        # oversampled for its on-screen size. Re-upload only when the stride actually changes
-        # (octave-snapped) or the data changed, so a continuous zoom is not a per-frame upload.
-        stride = self._lod_stride(layer, ctx)
-        if layer.dirty.gpu_dirty or stride != layer._gl.stride:
-            self.update_gpu_data(layer, layer._gl, stride=stride)
+        reduced, runs = self._plan(layer, ctx, solid=self._is_solid(layer, ctx))
 
         overrides = self.options.visual.overrides
         width_px = max(1.0, layer.style.line_width * overrides.line_width_multiplier * ctx.dpr)
@@ -417,13 +551,9 @@ class PolylineRenderer:
         # back to for its one depth-test-less layer, the axis3d overlay.
         if outline_width > 0.0:
             glUniform1i(self.u_outline_pass, 1)
-            glDrawElementsInstanced(
-                GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, C.c_void_p(0), layer._gl.instance_count
-            )
+            self._submit(layer._gl, reduced, runs)
             glUniform1i(self.u_outline_pass, 0)
-        glDrawElementsInstanced(
-            GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, C.c_void_p(0), layer._gl.instance_count
-        )
+        self._submit(layer._gl, reduced, runs)
         glBindVertexArray(0)
         glUseProgram(0)
 
@@ -464,9 +594,8 @@ class PolylineRenderer:
             layer._gl = self._create_buffers(layer)
             layer.dirty.gpu_dirty = True
 
-        stride = self._lod_stride(layer, ctx)
-        if layer.dirty.gpu_dirty or stride != layer._gl.stride:
-            self.update_gpu_data(layer, layer._gl, stride=stride)
+        # Density counts how often the line crosses a pixel, so it is never "solid" here.
+        reduced, runs = self._plan(layer, ctx, solid=False)
 
         overrides = self.options.visual.overrides
         width_px = max(1.0, layer.style.line_width * overrides.line_width_multiplier * ctx.dpr)
@@ -497,8 +626,6 @@ class PolylineRenderer:
         glUniform4f(self.u_acc_window, l, r, b, t)
 
         glBindVertexArray(layer._gl.vao)
-        glDrawElementsInstanced(
-            GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, C.c_void_p(0), layer._gl.instance_count
-        )
+        self._submit(layer._gl, reduced, runs)
         glBindVertexArray(0)
         glUseProgram(0)

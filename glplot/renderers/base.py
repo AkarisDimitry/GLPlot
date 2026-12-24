@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
+
+import numpy as np
 
 
 @dataclass
@@ -32,6 +34,14 @@ class GLScatterBuffers:
     lod_count: int = 0  # number of indices in the LOD buffer
     count: int = 0
     size: float = 5.0
+    #: The colour of every point when they all share one, in which case ``vbo_col`` is not
+    #: filled and the attribute is a constant. Likewise ``flat_size`` and ``vbo_size``.
+    flat_color: Optional[Tuple[float, float, float, float]] = None
+    flat_size: bool = False
+    #: Bounds of each stretch of the array (renderers/visible.py), measured on first use, and
+    #: how many times this upload has been drawn.
+    chunks: Optional[np.ndarray] = None
+    draws: int = 0
 
 
 @dataclass

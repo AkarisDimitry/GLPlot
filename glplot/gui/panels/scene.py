@@ -260,7 +260,9 @@ def _effective_color(layer: Any) -> Tuple[float, float, float, float]:
 
     colors = getattr(layer, "colors", None)
     if colors is not None:
-        arr = np.asarray(colors, dtype=np.float64)
+        # No dtype here: this runs every frame, and converting every row of a big cloud to
+        # show the first one held the whole interface to 30 fps at 10M points.
+        arr = np.asarray(colors)
         if arr.ndim == 2 and len(arr) > 0:
             return _as_rgba(arr[0])
         if arr.ndim == 1 and arr.size in (3, 4):

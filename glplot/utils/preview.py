@@ -89,6 +89,14 @@ def _rgba(
     return default
 
 
+def _skip_hidden(markers: object, count: int) -> None:
+    """Have a big scatter leave out the markers that end up wholly under later ones."""
+    from .hidden_markers import MIN_MARKERS, skip_hidden_markers
+
+    if count >= MIN_MARKERS:
+        skip_hidden_markers(markers)
+
+
 def _collapse_uniform_colors(colors: object) -> object:
     """One RGBA row when every row of ``colors`` is identical, otherwise ``colors`` untouched.
 
@@ -576,7 +584,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
             # A marker's outline is its edge, which matplotlib takes as a keyword pair
             # rather than as a path effect. `_outline_edge_kwargs` is empty for a layer with
             # no outline, so the call is character-for-character the historical one.
-            ax.scatter(
+            markers = ax.scatter(
                 verts[:, 0],
                 verts[:, 1],
                 verts[:, 2],
@@ -586,6 +594,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 label=_legend_label(layer),
                 **_outline_edge_kwargs(layer.style),
             )
+            _skip_hidden(markers, len(verts))
             continue
         if layer.layer_type == "wireframe3d" and layer.vertices is not None:
             verts = layer.vertices.reshape(-1, 2, 3)
@@ -828,7 +837,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
             # A size the caller *did* choose is still passed through untouched, so no
             # existing figure that tuned `s=` moves.
             explicit = layer.metadata.get("size_is_explicit", True)
-            ax.scatter(
+            markers = ax.scatter(
                 pts[:, 0],
                 pts[:, 1],
                 c=_collapse_uniform_colors(layer.colors),
@@ -841,6 +850,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 label=_legend_label(layer),
                 **_outline_edge_kwargs(layer.style),
             )
+            _skip_hidden(markers, len(pts))
         elif layer.layer_type == "patch" and layer.vertices is not None:
             fc = _rgba(layer.style.face_color, (0.2, 0.4, 0.8, 0.35))
             ec = _rgba(layer.style.edge_color, (0.2, 0.4, 0.8, 1.0))

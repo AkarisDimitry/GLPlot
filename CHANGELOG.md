@@ -19,6 +19,18 @@ for public releases.
     halves the export of a large one, and surfaces are projected as arrays: the 1.6-million-triangle surface of
     the gallery exports about ten times faster.
   - GIF frames choose their colours on several threads, and are held in a third of the memory.
+- **Millions of points.** What cannot be seen is no longer drawn, and at rest the picture is the same, pixel
+  for pixel. At 10 million points:
+  - A solid line is drawn through its extremes while the view or the scene is changing, about 4 ms a frame
+    instead of 90, and through every point 0.25 s after it stops. The reduced line keeps every spike and moves
+    the edge of a stroke by an eighth of a pixel at most.
+  - Zoomed into a time series or a trajectory, only the stretch in view is sent to the GPU (2 ms instead of 12 to
+    30). Lines take half the GPU memory, and a scatter in one colour under a third.
+  - Moving the mouse with the HUD open costs 4 ms instead of 28: the Scene panel converted the colours of every
+    point, on every frame, to show the first one.
+  - `savefig` of a scatter with per-point colours leaves out the markers that end up wholly under later opaque
+    ones: 3 million points at the default size take 1.3 s instead of 33. Markers under about `s=4`, and translucent
+    ones, gain nothing.
 - `tools/benchmark.py` times building and exporting typical figures, and checks that the pixels did not change.
 
 ## [0.3.0] - 2026-11-02
