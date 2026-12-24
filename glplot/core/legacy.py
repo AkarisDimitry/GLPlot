@@ -1,11 +1,78 @@
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import numpy as np
 
 from .layers import BaseLayer
+
+
+def _is_3d_layer(layer: Any) -> bool:
+    return str(getattr(layer, "layer_type", "")).endswith("3d")
+
+
+class LayerList(list):
+    """A scene's layers: a plain list that also knows whether it holds a 3D layer.
+
+    "Is this panel 3D?" is asked on every ``plot()`` call and several times a frame. Scanning
+    the layers for the answer made adding N of them cost N**2 -- nine seconds for an
+    ``errorbar`` of 5,000 points. The count is kept up to date while layers are appended,
+    which is how a scene grows; any other edit drops it and the next question counts again.
+
+    A layer's ``layer_type`` is fixed when it is constructed, so membership is all that can
+    change the answer.
+    """
+
+    __slots__ = ("_n_3d",)
+
+    def __init__(self, layers: Iterable[Any] = ()) -> None:
+        super().__init__(layers)
+        self._n_3d: Optional[int] = None
+
+    def has_3d(self) -> bool:
+        """True when at least one layer is a ``*3d`` one."""
+        if self._n_3d is None:
+            self._n_3d = sum(1 for layer in self if _is_3d_layer(layer))
+        return self._n_3d > 0
+
+    def append(self, layer: Any) -> None:
+        super().append(layer)
+        if self._n_3d is not None and _is_3d_layer(layer):
+            self._n_3d += 1
+
+    def __reduce__(self) -> tuple:
+        # list's own protocol restores the count and *then* appends the items, counting
+        # every layer of a copy twice.
+        return (type(self), (list(self),))
+
+
+def _dropping_the_count(name: str) -> Any:
+    edit = getattr(list, name)
+
+    @functools.wraps(edit)
+    def method(self: LayerList, *args: Any, **kwargs: Any) -> Any:
+        self._n_3d = None
+        return edit(self, *args, **kwargs)
+
+    return method
+
+
+# ``sort`` and ``reverse`` are absent on purpose: they move layers, they do not change which.
+for _name in (
+    "insert",
+    "extend",
+    "remove",
+    "pop",
+    "clear",
+    "__setitem__",
+    "__delitem__",
+    "__iadd__",
+    "__imul__",
+):
+    setattr(LayerList, _name, _dropping_the_count(_name))
+del _name
 
 
 @dataclass
@@ -47,11 +114,17 @@ class StripDataset:
 
 @dataclass
 class SceneData:
-    layers: List[BaseLayer] = field(default_factory=list)
+    layers: List[BaseLayer] = field(default_factory=LayerList)
     lines: LineDataset = field(default_factory=LineDataset)
     scatters: List[ScatterDataset] = field(default_factory=list)
     strips: List[StripDataset] = field(default_factory=list)
     texts: List[Dict[str, Any]] = field(default_factory=list)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # ``scene.layers = [...]`` is how layers are filtered and restored everywhere.
+        if name == "layers" and not isinstance(value, LayerList):
+            value = LayerList(value)
+        object.__setattr__(self, name, value)
 
 
 @dataclass

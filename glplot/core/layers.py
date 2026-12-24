@@ -10,6 +10,25 @@ if TYPE_CHECKING:
     from ..options import BlendMode
 
 
+#: Up to this many points, one reduction over both columns beats two per column.
+_SMALL_POINT_COUNT = 100
+
+
+def _xy_bounds(points: np.ndarray) -> Tuple[float, float, float, float]:
+    """``(xmin, xmax, ymin, ymax)`` of an ``(N, 2)`` array, NaN if a column holds one.
+
+    Asked of every layer on every fit and every limit query, so it calls the ufunc
+    reductions directly: ``np.min``'s Python wrapper costs several times the arithmetic on
+    the four corners of a bar.
+    """
+    low, high = np.minimum.reduce, np.maximum.reduce
+    if len(points) <= _SMALL_POINT_COUNT:
+        lo, hi = low(points, axis=0), high(points, axis=0)
+        return float(lo[0]), float(hi[0]), float(lo[1]), float(hi[1])
+    x, y = points[:, 0], points[:, 1]
+    return float(low(x)), float(high(x)), float(low(y)), float(high(y))
+
+
 @dataclass
 class LayerStyle:
     """Encapsulates all non-geometric visual properties of a layer."""
@@ -458,12 +477,7 @@ class ScatterLayer(_XYDataMixin, BaseLayer):
     def get_intrinsic_bounds(self) -> Optional[Tuple[float, float, float, float]]:
         if self.pts is None or len(self.pts) == 0:
             return None
-        return (
-            float(np.min(self.pts[:, 0])),
-            float(np.max(self.pts[:, 0])),
-            float(np.min(self.pts[:, 1])),
-            float(np.max(self.pts[:, 1])),
-        )
+        return _xy_bounds(self.pts)
 
     # matplotlib ``PathCollection`` spellings, for ``sc.set_offsets(xy)`` in callbacks.
 
@@ -518,12 +532,7 @@ class PolylineLayer(_XYDataMixin, BaseLayer):
     def get_intrinsic_bounds(self) -> Optional[Tuple[float, float, float, float]]:
         if self.pts is None or len(self.pts) == 0:
             return None
-        return (
-            float(np.min(self.pts[:, 0])),
-            float(np.max(self.pts[:, 0])),
-            float(np.min(self.pts[:, 1])),
-            float(np.max(self.pts[:, 1])),
-        )
+        return _xy_bounds(self.pts)
 
 
 @dataclass(eq=False)
@@ -557,12 +566,7 @@ class PatchLayer(BaseLayer):
     def get_intrinsic_bounds(self) -> Optional[Tuple[float, float, float, float]]:
         if self.vertices is None or len(self.vertices) == 0:
             return None
-        return (
-            float(np.min(self.vertices[:, 0])),
-            float(np.max(self.vertices[:, 0])),
-            float(np.min(self.vertices[:, 1])),
-            float(np.max(self.vertices[:, 1])),
-        )
+        return _xy_bounds(self.vertices)
 
 
 @dataclass(eq=False)

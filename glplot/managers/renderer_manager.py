@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import functools
+import inspect
+import math
 from enum import Flag, auto
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
@@ -19,6 +22,18 @@ from ..renderers.scatter import ScatterRenderer
 from ..renderers.text import TextRenderer
 
 
+def _takes_id_norm(draw: Any) -> bool:
+    """Whether a renderer's ``draw`` accepts ``id_norm`` (its place in the scene's colormap)."""
+    return _function_takes_id_norm(getattr(draw, "__func__", draw))
+
+
+@functools.lru_cache(maxsize=64)
+def _function_takes_id_norm(function: Any) -> bool:
+    # Reading a signature costs more than issuing the draw call it precedes, and this is asked
+    # once per layer per frame. Keyed by function: there are as many answers as renderers.
+    return "id_norm" in inspect.signature(function).parameters
+
+
 class LayerCapability(Flag):
     """Flags defining what a layer can participate in."""
 
@@ -28,6 +43,9 @@ class LayerCapability(Flag):
     PICKING = auto()  # Can be rendered in the picking pass
     EXPORT = auto()  # Can be exported to image
     OVERLAY = auto()  # Is an overlay (HUD-like)
+
+
+_UNSPECIFIED = object()
 
 
 class RendererManager:
@@ -89,18 +107,17 @@ class RendererManager:
         """
         # 1. Filter by visibility and capability metadata
         # (In V1, we assume all layers support EXACT/EXPORT unless specified)
+        # Default to EXACT | EXPORT | DENSITY if not specified. Answered once for all the layers
+        # that do not say: combining and testing enum flags is slow enough to show per layer.
+        by_default = capability in (
+            LayerCapability.EXACT | LayerCapability.EXPORT | LayerCapability.DENSITY
+        )
         eligible = []
         for layer in layers:
             if not layer.style.visible:
                 continue
-
-            # Capability check
-            # Default to EXACT | EXPORT | DENSITY if not specified
-            caps = layer.metadata.get(
-                "capabilities",
-                LayerCapability.EXACT | LayerCapability.EXPORT | LayerCapability.DENSITY,
-            )
-            if capability in caps:
+            caps = layer.metadata.get("capabilities", _UNSPECIFIED)
+            if by_default if caps is _UNSPECIFIED else capability in caps:
                 eligible.append(layer)
 
         # 2. Sort by zorder, maintaining stable insertion order for ties
@@ -250,11 +267,7 @@ class RendererManager:
         """Internal dispatcher for primitive types."""
         renderer = self.renderers.get(layer.layer_type)
         if renderer:
-            # Check if renderer expects id_norm
-            import inspect
-
-            sig = inspect.signature(renderer.draw)
-            if "id_norm" in sig.parameters:
+            if _takes_id_norm(renderer.draw):
                 renderer.draw(layer, context, id_norm=id_norm)
             else:
                 renderer.draw(layer, context)
@@ -280,7 +293,7 @@ class RendererManager:
 
             b = layer.get_intrinsic_bounds()
             if b:
-                if not all(np.isfinite(b)):
+                if not all(map(math.isfinite, b)):
                     continue
                 tx, ty = layer.translation
                 # A layer on a twin axis is in the *other* axis' scale: a ``twinx`` layer

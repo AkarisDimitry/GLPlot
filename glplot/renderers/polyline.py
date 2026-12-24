@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import ctypes as C
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Tuple
 
 import numpy as np
 from OpenGL.GL import *
@@ -289,6 +290,28 @@ class PolylineRenderer:
         bufs.stride = stride
         layer.dirty.gpu_dirty = False
 
+    @staticmethod
+    def _sample_step(n: int) -> int:
+        """Keep every how many of ``n`` points when measuring a line: about 4096 of them."""
+        return max(1, (n - 1) // 4096)
+
+    def _travel(self, layer: PolylineLayer) -> Tuple[float, float]:
+        """``(sum |dx|, sum |dy|)`` of the sampled path, in world units.
+
+        Independent of the view, so it is kept with the points it was measured on and redone
+        when they are replaced or flagged for upload -- the same signal that makes the buffers
+        follow an in-place edit.
+        """
+        known = getattr(layer, "_lod_travel", None)
+        if known is not None and known[0] is layer.pts and not layer.dirty.gpu_dirty:
+            return known[1]
+        s = self._sample_step(len(layer.pts))
+        steps = np.abs(np.diff(np.asarray(layer.pts[::s], dtype=np.float64), axis=0))
+        steps = steps[~np.isnan(steps).any(axis=1)]
+        travel = (float(steps[:, 0].sum()) * s, float(steps[:, 1].sum()) * s)
+        layer._lod_travel = (layer.pts, travel)
+        return travel
+
     def _lod_stride(self, layer: PolylineLayer, ctx: RenderContext) -> int:
         """Power-of-two decimation stride for the line at the current zoom, or 1 for full detail.
 
@@ -299,15 +322,22 @@ class PolylineRenderer:
         n = len(layer.pts)
         if n < 8 or not getattr(self.options, "lod_enabled", True):
             return 1
-        # On-screen length of the (sampled) path in pixels.
-        max_samples = 4096
-        s = max(1, (n - 1) // max_samples)
-        sample = layer.pts[::s]
-        if len(sample) < 2:
-            return 1
         l, r, b, t = ctx.window_world
         sx = ctx.fb_width / max(r - l, 1e-12)
         sy = ctx.fb_height / max(t - b, 1e-12)
+        budget = max(1, int(getattr(self.options, "default_line_budget_per_px", 8)))
+        # A path is at least as long as its travel along either axis. When that alone earns
+        # full detail -- nearly every line that is not zoomed far out -- the length below, a
+        # pass over the points per line per frame, cannot change the answer.
+        travel_x, travel_y = self._travel(layer)
+        at_least = max(travel_x * sx, travel_y * sy) * (1.0 - 1e-6)
+        if math.isfinite(at_least) and n <= int(at_least * budget):
+            return 1
+        # On-screen length of the (sampled) path in pixels.
+        s = self._sample_step(n)
+        sample = layer.pts[::s]
+        if len(sample) < 2:
+            return 1
         diffs = np.diff(np.asarray(sample, dtype=np.float64), axis=0)
         seg_px = np.linalg.norm(diffs * np.array([sx, sy])[None, :], axis=1)
         # nansum, because a nan in the points is legitimate: it is how a line marks a gap
@@ -316,7 +346,6 @@ class PolylineRenderer:
         length_px = float(np.nansum(seg_px) * s)
         if not np.isfinite(length_px):
             return 1
-        budget = max(1, int(getattr(self.options, "default_line_budget_per_px", 8)))
         max_pts = max(2, int(length_px * budget))
         if n <= max_pts:
             return 1

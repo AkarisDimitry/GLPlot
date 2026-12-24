@@ -1471,15 +1471,27 @@ def _axes_fraction_to_data(plot: GPULinePlot, axis: str, fraction: float) -> flo
     The fraction is of the *drawn* axis, so on a log axis it is interpolated in log space, as
     matplotlib's axes transform does.
     """
-    low, high = plot.get_xlim() if axis == "x" else plot.get_ylim()
-    world = low + (high - low) * float(fraction)
-    mode, params = _axis_scale(plot, axis)
-    if mode == "linear":
-        return world
-    from .utils import scale as scale_utils
+    return _axes_fractions_to_data(plot, axis, fraction)[0]
 
-    value = float(scale_utils.inverse(np.array([world], dtype=np.float64), mode, params)[0])
-    return value if np.isfinite(value) else world
+
+def _axes_fractions_to_data(plot: GPULinePlot, axis: str, *fractions: float) -> List[float]:
+    """:func:`_axes_fraction_to_data` for several places on one axis.
+
+    Reading a limit fits the view to every layer in the scene, so the two ends of a span are
+    worth asking for together.
+    """
+    low, high = plot.get_xlim() if axis == "x" else plot.get_ylim()
+    mode, params = _axis_scale(plot, axis)
+    values = []
+    for fraction in fractions:
+        world = low + (high - low) * float(fraction)
+        if mode != "linear":
+            from .utils import scale as scale_utils
+
+            value = float(scale_utils.inverse(np.array([world], dtype=np.float64), mode, params)[0])
+            world = value if np.isfinite(value) else world
+        values.append(world)
+    return values
 
 
 def _set_view_limits(
@@ -7752,8 +7764,7 @@ def axhspan(
     Examples:
         >>> gplt.axhspan(0.4, 0.6, color='red', alpha=0.2)
     """
-    x0 = _axes_fraction_to_data(_get_or_create_plot(), "x", xmin)
-    x1 = _axes_fraction_to_data(_get_or_create_plot(), "x", xmax)
+    x0, x1 = _axes_fractions_to_data(_get_or_create_plot(), "x", xmin, xmax)
     color = _styled_default(_get_or_create_plot(), color, (0.2, 0.4, 0.8, 0.35))
     layer = _rect_patch(x0, x1, float(ymin), float(ymax), color, alpha, label)
     layer.metadata.update({"guide": True, "artist": "axhspan"})
@@ -7788,8 +7799,7 @@ def axvspan(
     Examples:
         >>> gplt.axvspan(2.0, 3.0, color='green', alpha=0.2)
     """
-    y0 = _axes_fraction_to_data(_get_or_create_plot(), "y", ymin)
-    y1 = _axes_fraction_to_data(_get_or_create_plot(), "y", ymax)
+    y0, y1 = _axes_fractions_to_data(_get_or_create_plot(), "y", ymin, ymax)
     color = _styled_default(_get_or_create_plot(), color, (0.2, 0.4, 0.8, 0.35))
     layer = _rect_patch(float(xmin), float(xmax), y0, y1, color, alpha, label)
     layer.metadata.update({"guide": True, "artist": "axvspan"})
@@ -12617,8 +12627,7 @@ def axhline(
         >>> gplt.axhline(0, color="gray", linestyle="--")
 
     """
-    x0 = _axes_fraction_to_data(_get_or_create_plot(), "x", xmin)
-    x1 = _axes_fraction_to_data(_get_or_create_plot(), "x", xmax)
+    x0, x1 = _axes_fractions_to_data(_get_or_create_plot(), "x", xmin, xmax)
     artists = hlines(
         float(y), x0, x1, colors=color, linestyles=linestyle, linewidth=linewidth, label=label
     )
@@ -12654,8 +12663,7 @@ def axvline(
         >>> gplt.axvline(2.5, color="tab:red", label="threshold")
 
     """
-    y0 = _axes_fraction_to_data(_get_or_create_plot(), "y", ymin)
-    y1 = _axes_fraction_to_data(_get_or_create_plot(), "y", ymax)
+    y0, y1 = _axes_fractions_to_data(_get_or_create_plot(), "y", ymin, ymax)
     artists = vlines(
         float(x), y0, y1, colors=color, linestyles=linestyle, linewidth=linewidth, label=label
     )
