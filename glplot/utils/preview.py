@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -479,6 +480,58 @@ def _set_polygons(collection: object, polygons: np.ndarray) -> None:
     collection.stale = True
 
 
+@functools.lru_cache(maxsize=1)
+def _triangle_mesh_class() -> type:
+    """``Poly3DCollection`` for a mesh of triangles, projected as arrays.
+
+    matplotlib projects, measures and sorts the faces of a surface one at a time in Python, on
+    every draw: a 1.6-million-triangle surface spent 15 of its 19 seconds there. The faces come
+    out in the same order with the same coordinates and colours; anything but a plain set of
+    triangles is handed back to matplotlib.
+
+    Built on first use because importing ``mplot3d`` is not free.
+    """
+    from mpl_toolkits.mplot3d import proj3d
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    class TriangleMesh(Poly3DCollection):
+        def do_3d_projection(self) -> float:
+            corners = self._vec
+            count = len(self._segslices)
+            if (
+                count == 0
+                or corners.shape[1] != 3 * count
+                or not self._closed
+                or self._A is not None
+                or self._codes3d is not None
+                or self._sort_zpos is not None
+                or self._zsortfunc is not np.average
+            ):
+                return super().do_3d_projection()
+            xs, ys, zs = proj3d.proj_transform(*corners[:3], self.axes.M)
+            depth = zs.reshape(count, 3).mean(axis=1)
+            if np.isnan(depth).any():
+                return super().do_3d_projection()  # NaN has no place in an order
+            back_to_front = np.argsort(-depth, kind="stable")
+
+            faces, edges = self._facecolor3d, self._edgecolor3d
+            if len(faces) != count:
+                faces = faces.repeat(count, axis=0)
+            if len(edges) == 0:
+                edges = faces
+            elif len(edges) != count:
+                edges = edges.repeat(count, axis=0)
+            self._facecolors2d = faces[back_to_front]
+            self._edgecolors2d = edges[back_to_front]
+            outlines = np.column_stack([xs, ys]).reshape(count, 3, 2)
+            _set_polygons(self, outlines[back_to_front])
+            if len(self._edgecolor3d) != len(faces):
+                self._edgecolors2d = self._edgecolor3d
+            return np.min(zs)
+
+    return TriangleMesh
+
+
 def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> None:
     """Draw one panel's layers into ``ax``.
 
@@ -589,6 +642,8 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 layer.metadata.get("ssao_strength", getattr(ssao_opts, "strength", 0.45))
             )
             if layer.indices is not None and len(layer.indices) >= 3:
+                from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
                 tris = np.asarray(layer.indices, dtype=int).reshape(-1, 3)
                 face_color = color[tris[:, 0]] if color is not None else None
                 if face_color is not None and ssao_on:
@@ -610,6 +665,8 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                     ),
                     alpha=0.92,
                 )
+                if type(surf) is Poly3DCollection:
+                    surf.__class__ = _triangle_mesh_class()
                 if face_color is not None:
                     # A collection-wide alpha overrides every face's own, which silently
                     # threw away the caller's transparency: plot_surface(alpha=0.5) bakes
@@ -2097,7 +2154,31 @@ def _apply_style_chrome(fig: object, ax: object, has_3d: bool, engine: object) -
 TITLE_MIN_FONTSIZE = 14
 
 
-def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FONTSIZE) -> None:
+def _layout_pass(fig: object) -> None:
+    """Settle ``fig``'s layout -- aspect, limits, ticks, labels, titles -- and paint nothing.
+
+    The data are hidden for the length of it: no tick or title is placed by looking at them,
+    and a 3-D surface projects and sorts every one of its faces before the renderer gets to
+    discard it.
+    """
+    hidden = [
+        artist
+        for ax in fig.axes
+        for artist in (*ax.lines, *ax.collections, *ax.patches, *ax.images)
+        if artist.get_visible()
+    ]
+    for artist in hidden:
+        artist.set_visible(False)
+    try:
+        fig.draw_without_rendering()
+    finally:
+        for artist in hidden:
+            artist.set_visible(True)
+
+
+def _autosize_title(
+    fig: object, ax: object, min_fontsize: float = TITLE_MIN_FONTSIZE, settle: bool = True
+) -> None:
     """Shrink an overlong title just enough to stop it clipping the figure's own edges.
 
     ``TITLE_FONTSIZE`` is deliberately large (readable in a README thumbnail), but a
@@ -2106,6 +2187,9 @@ def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FON
     the real rendered glyph width (not a character-count guess) and backing off in small
     steps keeps every title as large as it can be while still fitting, rather than either
     picking one fixed smaller size for everyone or leaving the largest titles cut off.
+
+    ``settle=False`` is for a caller that draws the figure straight afterwards, and so has no
+    use for a layout brought up to date with the new title size here.
     """
     title = ax.title
     if not title.get_text():
@@ -2113,8 +2197,7 @@ def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FON
     canvas = getattr(fig, "canvas", None)
     if canvas is None or not hasattr(canvas, "get_renderer"):
         return
-    # A layout pass: everything a draw does except painting. Nobody looks at these pixels.
-    fig.draw_without_rendering()
+    _layout_pass(fig)
     fig_width_px = fig.get_size_inches()[0] * fig.dpi
     margin_px = fig_width_px * 0.015
     # The title is centered on the *axes* (matplotlib's default title x=0.5 is in axes,
@@ -2157,7 +2240,7 @@ def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FON
             break
         title.set_fontsize(max(title.get_fontsize() * 0.9, min_fontsize))
         shrunk = True
-    if shrunk:
+    if shrunk and settle:
         fig.draw_without_rendering()  # once, so whatever reads the figure next sees the final layout
 
 
@@ -2187,7 +2270,7 @@ def _reapply_pinned_limits(ax: object, has_3d: bool, engine: object) -> None:
             ax.set_ylim(*_data_limits(engine, "y", get_ylim()))
 
 
-def _build_preview_figure(engine: object, scale: float = 1.0):
+def _build_preview_figure(engine: object, scale: float = 1.0, settle: bool = True):
     """Build (but do not save) the matplotlib ``Figure`` a preview export draws into.
 
     Shared by :func:`render_preview` (writes it to a file) and :func:`render_preview_array`
@@ -2460,7 +2543,7 @@ def _build_preview_figure(engine: object, scale: float = 1.0):
         # shift the axes horizontally (room for y-tick labels, the 3D margin fix), and a
         # title is centered on its *axes*, not the figure -- sizing against the pre-layout
         # position measured a fit that layout then invalidated.
-        _autosize_title(fig, title_ax)
+        _autosize_title(fig, title_ax, settle=settle)
         # _autosize_title() redraws the canvas (fig.canvas.draw()) up to 20 times while it
         # measures the title -- and matplotlib's Axes3D re-runs its own content-fitting
         # autoscale on some of those internal draws even after set_xlim3d()/set_ylim3d()/
@@ -2490,7 +2573,7 @@ def render_preview(engine: object, filename: str, scale: float = 1.0, **savefig_
 def _render_preview_file(engine: object, filename: str, scale: float, savefig_kwargs) -> None:
     import matplotlib.pyplot as mpl
 
-    fig = _build_preview_figure(engine, scale)
+    fig = _build_preview_figure(engine, scale, settle=False)
     # A file-like target (``io.BytesIO()``, an open file) is a legitimate ``savefig``
     # destination and has no parent directory to create.
     if isinstance(filename, (str, os.PathLike)):
@@ -2515,7 +2598,7 @@ def render_preview_array(engine: object, scale: float = 1.0) -> np.ndarray:
     import matplotlib.pyplot as mpl
 
     with _look_fonts(engine):
-        fig = _build_preview_figure(engine, scale)
+        fig = _build_preview_figure(engine, scale, settle=False)
         fig.canvas.draw()
         rgb = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
     mpl.close(fig)
@@ -2550,7 +2633,7 @@ def render_preview_bytes(
     import matplotlib.pyplot as mpl
 
     with _look_fonts(engine):
-        fig = _build_preview_figure(engine, scale)
+        fig = _build_preview_figure(engine, scale, settle=inspect is not None)
         try:
             overrides = inspect(fig) if inspect is not None else None
             buffer = io.BytesIO()
