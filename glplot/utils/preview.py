@@ -2241,7 +2241,8 @@ def _autosize_title(
         title.set_fontsize(max(title.get_fontsize() * 0.9, min_fontsize))
         shrunk = True
     if shrunk and settle:
-        fig.draw_without_rendering()  # once, so whatever reads the figure next sees the final layout
+        # once, so whatever reads the figure next sees the final layout
+        fig.draw_without_rendering()
 
 
 def _reapply_pinned_limits(ax: object, has_3d: bool, engine: object) -> None:

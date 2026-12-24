@@ -185,9 +185,7 @@ def encode(
             delay = max(20, int(round(1000.0 / fps / 10.0)) * 10)
             palette = list(
                 map_frames(
-                    lambda im: im.quantize(
-                        colors=256, method=Image.Quantize.MEDIANCUT, dither=0
-                    ),
+                    lambda im: im.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=0),
                     images,
                 )
             )

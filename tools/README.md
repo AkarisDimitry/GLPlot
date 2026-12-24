@@ -27,6 +27,19 @@ can be judged next to the others before it is committed.
 
 ---
 
+### `benchmark.py`
+**Purpose**: Time building and exporting typical figures, and check that the pixels did not change
+
+**Usage** (headless):
+```bash
+python tools/benchmark.py --save before.json       # on the code as it is
+python tools/benchmark.py --against before.json    # after a change: both times, same picture or not
+```
+
+**When to use**: before and after any change made for speed. It fails when a picture changed.
+
+---
+
 ### `check_gl_capabilities.py`
 **Purpose**: Verify OpenGL capabilities on your system
 
