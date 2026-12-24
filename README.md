@@ -664,8 +664,8 @@ pytest tests/test_pyplot.py::test_plot_accepts_y_only_and_returns_artists  # one
 ```
 
 6,800+ tests, run fully headless (no window is ever displayed) so they work in CI. The
-matrix covers Python 3.11–3.13 on Ubuntu, macOS, and Windows; `black`, `isort`, and `flake8`
-are enforced on every push. See `examples/benchmark/` for reproducible performance
+matrix covers Python 3.11–3.13 on Ubuntu and Windows, and 3.12 on macOS; `black`, `isort`, and
+`flake8` are enforced on every push. See `examples/benchmark/` for reproducible performance
 comparisons against Matplotlib, VisPy, fastplotlib, Datashader, and hvPlot, and `tools/`
 for GPU/environment diagnostics.
 

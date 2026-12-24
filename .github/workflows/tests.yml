@@ -24,6 +24,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ['3.11', '3.12', '3.13']
+        # One macOS job, not three: GitHub is short of free Apple-silicon machines and cancels
+        # a job that waits 15 minutes for one, which paints a passing run red. Linux and Windows
+        # still cover every Python version, and an Intel image is no way out (imgui-bundle ships
+        # no Intel macOS wheels). retry-unassigned.yml asks again when even this one gets none.
+        exclude:
+          - os: macos-latest
+            python-version: '3.11'
+          - os: macos-latest
+            python-version: '3.13'
 
     steps:
     - uses: actions/checkout@v7
