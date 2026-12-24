@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..utils.anim_export import map_frames
 from .state import McpError
 
 __all__ = [
@@ -182,9 +183,12 @@ def encode(
             # A GIF's frame delay is a whole number of centiseconds, and most players treat
             # anything under 2 as 10: the nearest delay is what the file really plays at.
             delay = max(20, int(round(1000.0 / fps / 10.0)) * 10)
-            palette = [
-                im.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=0) for im in images
-            ]
+            palette = list(
+                map_frames(
+                    lambda im: im.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=0),
+                    images,
+                )
+            )
             palette[0].save(
                 path,
                 save_all=True,

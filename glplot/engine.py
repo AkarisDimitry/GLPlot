@@ -604,6 +604,8 @@ class GPULinePlot:
         """
         if self.active_panel.ndim is not None:
             return int(self.active_panel.ndim) == 3
+        if not self.scene.layers.has_3d():
+            return False
         data_layers = [
             layer
             for layer in self.scene.layers
@@ -2625,7 +2627,11 @@ class GPULinePlot:
         # 1. Prepare RenderContext for this frame
         mvp = self.camera_controller.mvp(self.width, self.height)
         window = self.camera_controller.world_window(self.width, self.height)
-        prob = self._compute_lod_keep_prob()
+        # Only a line family thins itself out by this probability, and working it out means
+        # measuring every polyline on screen: not something a frame without one should pay.
+        layers = self._get_all_layers()
+        has_family = any(layer.layer_type == "line_family" for layer in layers)
+        prob = self._compute_lod_keep_prob() if has_family else 1.0
         base_alpha = self._get_adaptive_alpha(self.scene.lines.count)
 
         ndc_scale, ndc_offset = self._get_ndc_transform(window)
@@ -2648,8 +2654,6 @@ class GPULinePlot:
         )
 
         # 2. Draw using the new RendererManager (Modular Architecture)
-        layers = self._get_all_layers()
-
         # Skip 2D axis overlay for pure 3D scenes — 3D bounding box from ensure_3d_axes() takes
         # its place
         if not self._is_pure_3d_scene():
@@ -2812,14 +2816,57 @@ class GPULinePlot:
     # Main loop
     # --------------------------------------------------------
 
+    #: Longest the reactive loop sleeps before looking for work nobody signalled, in seconds.
+    _IDLE_WAIT = 0.02
+
+    def _idle_timeout(self) -> float:
+        """How long the reactive loop may sleep before the next iteration, in seconds.
+
+        With nothing to draw, ``_IDLE_WAIT``. With a frame already owed -- something is
+        animating, or a dirty flag is up -- sleeping that long *added* 20 ms to every frame,
+        which held an animation under 50 fps however cheap it was to draw. The swap is what
+        paces those (vsync). It does not block for a hidden or occluded window on every
+        platform, though, so the wait still tops the iteration up to most of a refresh period:
+        never enough to miss a refresh, enough not to spin a core.
+        """
+        animating = (
+            bool(self._frame_callbacks)
+            or self.frame.dirty_scene
+            or self.frame.dirty_ui
+            or any(
+                panel.timeline.playing or (panel.camera3d.auto_spin and panel.is_3d())
+                for panel in self.panels
+            )
+        )
+        if not animating:
+            return self._IDLE_WAIT
+        elapsed = time.perf_counter() - self._frame_started
+        return min(max(0.75 * self._refresh_period - elapsed, 0.0), self._IDLE_WAIT)
+
+    @staticmethod
+    def _monitor_refresh_period() -> float:
+        """Seconds between refreshes of the primary monitor; 1/60 when it will not say."""
+        try:
+            rate = float(glfw.get_video_mode(glfw.get_primary_monitor()).refresh_rate)
+        except Exception:  # no monitor, or a headless GLFW platform
+            rate = 0.0
+        return 1.0 / rate if rate > 0.0 else 1.0 / 60.0
+
     def _main_loop(self) -> None:
         glfw.swap_interval(1)
+        self._refresh_period = self._monitor_refresh_period()
+        self._frame_started = time.perf_counter()
 
         while not glfw.window_should_close(self.window):
             if self.options.reactive_rendering:
-                glfw.wait_events_timeout(0.02)
+                timeout = self._idle_timeout()
+                if timeout > 0.0:
+                    glfw.wait_events_timeout(timeout)
+                else:
+                    glfw.poll_events()
             else:
                 glfw.poll_events()
+            self._frame_started = time.perf_counter()
 
             # 0. Drain GUI workspace commands.
             # Ordering is load-bearing: panels may not mutate the scene from their draw

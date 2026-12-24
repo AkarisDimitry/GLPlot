@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -433,6 +434,104 @@ def _segment_runs(segments: np.ndarray) -> list:
     return runs
 
 
+def _add_line(ax: object, line: object) -> None:
+    """``ax.plot`` for a line that is already built: added, measured, autoscale asked for.
+
+    ``plot`` also parses a format string, a colour cycle and unit converters. A figure made of
+    thousands of short lines (error bars, stems, contours) spends its export there.
+    """
+    ax.add_line(line)
+    getattr(ax, "_request_autoscale_view", ax.autoscale_view)()
+
+
+def _add_polygon(ax: object, patch: object, vertices: np.ndarray) -> None:
+    """``ax.add_patch`` for a straight-edged polygon in data units.
+
+    ``add_patch`` finds a patch's extent by searching each of its edges, as a Bezier curve, for
+    interior extrema. Straight edges have none: the corners are the extent.
+    """
+    corners = np.asarray(vertices, dtype=float)
+    if not np.isfinite(corners).all():
+        ax.add_patch(patch)  # how a gap in the outline is measured is matplotlib's business
+        return
+    ax.add_artist(patch)
+    ax.update_datalim(corners)
+
+
+def _set_polygons(collection: object, polygons: np.ndarray) -> None:
+    """``PolyCollection.set_verts`` for ``(N, M, 2)`` finite-or-not polygons, all closed.
+
+    A ``pcolormesh`` or a filled band is hundreds of thousands of triangles that share one list
+    of path codes. ``set_verts`` validates each as if it stood alone, which took twice as long
+    as drawing them.
+    """
+    from matplotlib.path import Path as MplPath
+
+    build = getattr(MplPath, "_fast_from_codes_and_verts", None)
+    if build is None or len(polygons) == 0:  # pragma: no cover - a matplotlib without it
+        collection.set_verts(polygons)
+        return
+    closed = np.concatenate((polygons, polygons[:, :1]), axis=1).astype(float)
+    codes = np.full(closed.shape[1], MplPath.LINETO, dtype=MplPath.code_type)
+    codes[0], codes[-1] = MplPath.MOVETO, MplPath.CLOSEPOLY
+    template = MplPath(closed[0], codes)
+    # Set directly: ``PolyCollection.set_paths`` *is* ``set_verts``.
+    collection._paths = [build(outline, codes, template) for outline in closed]
+    collection.stale = True
+
+
+@functools.lru_cache(maxsize=1)
+def _triangle_mesh_class() -> type:
+    """``Poly3DCollection`` for a mesh of triangles, projected as arrays.
+
+    matplotlib projects, measures and sorts the faces of a surface one at a time in Python, on
+    every draw: a 1.6-million-triangle surface spent 15 of its 19 seconds there. The faces come
+    out in the same order with the same coordinates and colours; anything but a plain set of
+    triangles is handed back to matplotlib.
+
+    Built on first use because importing ``mplot3d`` is not free.
+    """
+    from mpl_toolkits.mplot3d import proj3d
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    class TriangleMesh(Poly3DCollection):
+        def do_3d_projection(self) -> float:
+            corners = self._vec
+            count = len(self._segslices)
+            if (
+                count == 0
+                or corners.shape[1] != 3 * count
+                or not self._closed
+                or self._A is not None
+                or self._codes3d is not None
+                or self._sort_zpos is not None
+                or self._zsortfunc is not np.average
+            ):
+                return super().do_3d_projection()
+            xs, ys, zs = proj3d.proj_transform(*corners[:3], self.axes.M)
+            depth = zs.reshape(count, 3).mean(axis=1)
+            if np.isnan(depth).any():
+                return super().do_3d_projection()  # NaN has no place in an order
+            back_to_front = np.argsort(-depth, kind="stable")
+
+            faces, edges = self._facecolor3d, self._edgecolor3d
+            if len(faces) != count:
+                faces = faces.repeat(count, axis=0)
+            if len(edges) == 0:
+                edges = faces
+            elif len(edges) != count:
+                edges = edges.repeat(count, axis=0)
+            self._facecolors2d = faces[back_to_front]
+            self._edgecolors2d = edges[back_to_front]
+            outlines = np.column_stack([xs, ys]).reshape(count, 3, 2)
+            _set_polygons(self, outlines[back_to_front])
+            if len(self._edgecolor3d) != len(faces):
+                self._edgecolors2d = self._edgecolor3d
+            return np.min(zs)
+
+    return TriangleMesh
+
+
 def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> None:
     """Draw one panel's layers into ``ax``.
 
@@ -445,6 +544,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
     caller that only has layers still works: the lookups below degrade to the per-layer
     ``metadata`` values, which is what a layer carries when SSAO was set on the layer itself.
     """
+    from matplotlib.lines import Line2D
     from matplotlib.patches import Polygon
 
     from ..core.camera3d import SYSTEM_3D_ARTISTS
@@ -500,22 +600,31 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
             # a plain Line3D always lands under a surface; a zorder above anything it
             # assigns is what puts the line on top here too.
             overlay = not getattr(layer.style, "depth_test", True)
+            from mpl_toolkits.mplot3d.art3d import line_2d_to_3d
+
             # The layer holds segments (pairs of points); a 3-D curve is a run of segments
             # that each start where the last ended. One ``plot`` per run, as matplotlib draws
             # a 3-D line -- not one per segment, which made a 1,600-point trajectory 1,600
             # artists per frame and an animation of it minutes long.
-            for idx, run in enumerate(_segment_runs(verts)):
-                (line,) = ax.plot(
+            had_data = ax.has_data()
+            runs = _segment_runs(verts)
+            for idx, run in enumerate(runs):
+                line = Line2D(
                     run[:, 0],
                     run[:, 1],
-                    run[:, 2],
                     color=color,
                     linewidth=line_width,
                     label=_legend_label(layer) if idx == 0 else None,
                 )
+                line_2d_to_3d(line, zs=run[:, 2])
+                ax.add_line(line)
                 _apply_outline(line, layer.style, line_width)
                 if overlay:
                     line.set_zorder(_OVERLAY_ZORDER)
+            if runs:
+                # The box is refitted once for the layer. ``ax.plot`` refits it per line, which
+                # for the edges of a ``bar3d`` was most of the export.
+                ax.auto_scale_xyz(*np.concatenate(runs).T, had_data)
             continue
         if layer.layer_type in {"mesh3d", "bars3d"} and layer.vertices is not None:
             verts = layer.vertices
@@ -533,6 +642,8 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 layer.metadata.get("ssao_strength", getattr(ssao_opts, "strength", 0.45))
             )
             if layer.indices is not None and len(layer.indices) >= 3:
+                from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
                 tris = np.asarray(layer.indices, dtype=int).reshape(-1, 3)
                 face_color = color[tris[:, 0]] if color is not None else None
                 if face_color is not None and ssao_on:
@@ -554,6 +665,8 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                     ),
                     alpha=0.92,
                 )
+                if type(surf) is Poly3DCollection:
+                    surf.__class__ = _triangle_mesh_class()
                 if face_color is not None:
                     # A collection-wide alpha overrides every face's own, which silently
                     # threw away the caller's transparency: plot_surface(alpha=0.5) bakes
@@ -696,13 +809,14 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                     _apply_outline(quiver, layer.style)
             else:
                 pts = layer.pts
-                (line,) = ax.plot(
+                line = Line2D(
                     pts[:, 0],
                     pts[:, 1],
                     color=_rgba(layer.style.color),
                     linewidth=layer.style.line_width,
                     label=_legend_label(layer),
                 )
+                _add_line(ax, line)
                 _apply_outline(line, layer.style, layer.style.line_width)
         elif layer.layer_type == "patch" and layer.metadata.get("artist_group") == "quiver":
             pass  # arrowheads handled by ax.quiver() above — skip raw triangles
@@ -746,7 +860,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 )
                 if not layer.metadata.get("edge_as_outline"):
                     _apply_outline(patch, layer.style, layer.style.line_width)
-                ax.add_patch(patch)
+                _add_polygon(ax, patch, layer.vertices)
             elif layer.indices is not None and getattr(layer, "mode", "strip") == "triangles":
                 from matplotlib.collections import PolyCollection
 
@@ -815,11 +929,12 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                         continue
                     collection_style = dict(edgecolors=[fc], linewidths=0.6)
                 coll = PolyCollection(
-                    polys,
+                    [],
                     facecolors=face_colors,
                     label=_legend_label(layer),
                     **collection_style,
                 )
+                _set_polygons(coll, polys)
                 if outline_segments is not None and len(outline_segments):
                     from matplotlib.collections import LineCollection
 
@@ -2039,7 +2154,31 @@ def _apply_style_chrome(fig: object, ax: object, has_3d: bool, engine: object) -
 TITLE_MIN_FONTSIZE = 14
 
 
-def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FONTSIZE) -> None:
+def _layout_pass(fig: object) -> None:
+    """Settle ``fig``'s layout -- aspect, limits, ticks, labels, titles -- and paint nothing.
+
+    The data are hidden for the length of it: no tick or title is placed by looking at them,
+    and a 3-D surface projects and sorts every one of its faces before the renderer gets to
+    discard it.
+    """
+    hidden = [
+        artist
+        for ax in fig.axes
+        for artist in (*ax.lines, *ax.collections, *ax.patches, *ax.images)
+        if artist.get_visible()
+    ]
+    for artist in hidden:
+        artist.set_visible(False)
+    try:
+        fig.draw_without_rendering()
+    finally:
+        for artist in hidden:
+            artist.set_visible(True)
+
+
+def _autosize_title(
+    fig: object, ax: object, min_fontsize: float = TITLE_MIN_FONTSIZE, settle: bool = True
+) -> None:
     """Shrink an overlong title just enough to stop it clipping the figure's own edges.
 
     ``TITLE_FONTSIZE`` is deliberately large (readable in a README thumbnail), but a
@@ -2048,6 +2187,9 @@ def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FON
     the real rendered glyph width (not a character-count guess) and backing off in small
     steps keeps every title as large as it can be while still fitting, rather than either
     picking one fixed smaller size for everyone or leaving the largest titles cut off.
+
+    ``settle=False`` is for a caller that draws the figure straight afterwards, and so has no
+    use for a layout brought up to date with the new title size here.
     """
     title = ax.title
     if not title.get_text():
@@ -2055,7 +2197,7 @@ def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FON
     canvas = getattr(fig, "canvas", None)
     if canvas is None or not hasattr(canvas, "get_renderer"):
         return
-    fig.canvas.draw()
+    _layout_pass(fig)
     fig_width_px = fig.get_size_inches()[0] * fig.dpi
     margin_px = fig_width_px * 0.015
     # The title is centered on the *axes* (matplotlib's default title x=0.5 is in axes,
@@ -2098,8 +2240,9 @@ def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FON
             break
         title.set_fontsize(max(title.get_fontsize() * 0.9, min_fontsize))
         shrunk = True
-    if shrunk:
-        fig.canvas.draw()  # once, so whatever reads the figure next sees the final layout
+    if shrunk and settle:
+        # once, so whatever reads the figure next sees the final layout
+        fig.draw_without_rendering()
 
 
 def _reapply_pinned_limits(ax: object, has_3d: bool, engine: object) -> None:
@@ -2128,7 +2271,7 @@ def _reapply_pinned_limits(ax: object, has_3d: bool, engine: object) -> None:
             ax.set_ylim(*_data_limits(engine, "y", get_ylim()))
 
 
-def _build_preview_figure(engine: object, scale: float = 1.0):
+def _build_preview_figure(engine: object, scale: float = 1.0, settle: bool = True):
     """Build (but do not save) the matplotlib ``Figure`` a preview export draws into.
 
     Shared by :func:`render_preview` (writes it to a file) and :func:`render_preview_array`
@@ -2401,7 +2544,7 @@ def _build_preview_figure(engine: object, scale: float = 1.0):
         # shift the axes horizontally (room for y-tick labels, the 3D margin fix), and a
         # title is centered on its *axes*, not the figure -- sizing against the pre-layout
         # position measured a fit that layout then invalidated.
-        _autosize_title(fig, title_ax)
+        _autosize_title(fig, title_ax, settle=settle)
         # _autosize_title() redraws the canvas (fig.canvas.draw()) up to 20 times while it
         # measures the title -- and matplotlib's Axes3D re-runs its own content-fitting
         # autoscale on some of those internal draws even after set_xlim3d()/set_ylim3d()/
@@ -2431,7 +2574,7 @@ def render_preview(engine: object, filename: str, scale: float = 1.0, **savefig_
 def _render_preview_file(engine: object, filename: str, scale: float, savefig_kwargs) -> None:
     import matplotlib.pyplot as mpl
 
-    fig = _build_preview_figure(engine, scale)
+    fig = _build_preview_figure(engine, scale, settle=False)
     # A file-like target (``io.BytesIO()``, an open file) is a legitimate ``savefig``
     # destination and has no parent directory to create.
     if isinstance(filename, (str, os.PathLike)):
@@ -2456,7 +2599,7 @@ def render_preview_array(engine: object, scale: float = 1.0) -> np.ndarray:
     import matplotlib.pyplot as mpl
 
     with _look_fonts(engine):
-        fig = _build_preview_figure(engine, scale)
+        fig = _build_preview_figure(engine, scale, settle=False)
         fig.canvas.draw()
         rgb = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
     mpl.close(fig)
@@ -2491,7 +2634,7 @@ def render_preview_bytes(
     import matplotlib.pyplot as mpl
 
     with _look_fonts(engine):
-        fig = _build_preview_figure(engine, scale)
+        fig = _build_preview_figure(engine, scale, settle=inspect is not None)
         try:
             overrides = inspect(fig) if inspect is not None else None
             buffer = io.BytesIO()

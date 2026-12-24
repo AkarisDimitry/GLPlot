@@ -8,6 +8,7 @@ import inspect
 import sys as _sys
 import time
 import warnings
+from bisect import bisect_left
 from numbers import Integral
 from typing import Any, List, Literal, Optional, Sequence, Tuple, Union
 
@@ -1471,15 +1472,27 @@ def _axes_fraction_to_data(plot: GPULinePlot, axis: str, fraction: float) -> flo
     The fraction is of the *drawn* axis, so on a log axis it is interpolated in log space, as
     matplotlib's axes transform does.
     """
-    low, high = plot.get_xlim() if axis == "x" else plot.get_ylim()
-    world = low + (high - low) * float(fraction)
-    mode, params = _axis_scale(plot, axis)
-    if mode == "linear":
-        return world
-    from .utils import scale as scale_utils
+    return _axes_fractions_to_data(plot, axis, fraction)[0]
 
-    value = float(scale_utils.inverse(np.array([world], dtype=np.float64), mode, params)[0])
-    return value if np.isfinite(value) else world
+
+def _axes_fractions_to_data(plot: GPULinePlot, axis: str, *fractions: float) -> List[float]:
+    """:func:`_axes_fraction_to_data` for several places on one axis.
+
+    Reading a limit fits the view to every layer in the scene, so the two ends of a span are
+    worth asking for together.
+    """
+    low, high = plot.get_xlim() if axis == "x" else plot.get_ylim()
+    mode, params = _axis_scale(plot, axis)
+    values = []
+    for fraction in fractions:
+        world = low + (high - low) * float(fraction)
+        if mode != "linear":
+            from .utils import scale as scale_utils
+
+            value = float(scale_utils.inverse(np.array([world], dtype=np.float64), mode, params)[0])
+            world = value if np.isfinite(value) else world
+        values.append(world)
+    return values
 
 
 def _set_view_limits(
@@ -7752,8 +7765,7 @@ def axhspan(
     Examples:
         >>> gplt.axhspan(0.4, 0.6, color='red', alpha=0.2)
     """
-    x0 = _axes_fraction_to_data(_get_or_create_plot(), "x", xmin)
-    x1 = _axes_fraction_to_data(_get_or_create_plot(), "x", xmax)
+    x0, x1 = _axes_fractions_to_data(_get_or_create_plot(), "x", xmin, xmax)
     color = _styled_default(_get_or_create_plot(), color, (0.2, 0.4, 0.8, 0.35))
     layer = _rect_patch(x0, x1, float(ymin), float(ymax), color, alpha, label)
     layer.metadata.update({"guide": True, "artist": "axhspan"})
@@ -7788,8 +7800,7 @@ def axvspan(
     Examples:
         >>> gplt.axvspan(2.0, 3.0, color='green', alpha=0.2)
     """
-    y0 = _axes_fraction_to_data(_get_or_create_plot(), "y", ymin)
-    y1 = _axes_fraction_to_data(_get_or_create_plot(), "y", ymax)
+    y0, y1 = _axes_fractions_to_data(_get_or_create_plot(), "y", ymin, ymax)
     color = _styled_default(_get_or_create_plot(), color, (0.2, 0.4, 0.8, 0.35))
     layer = _rect_patch(float(xmin), float(xmax), y0, y1, color, alpha, label)
     layer.metadata.update({"guide": True, "artist": "axvspan"})
@@ -11811,41 +11822,50 @@ def arrow(
 
 
 def _stream_sample(
-    gx: np.ndarray, gy: np.ndarray, u: np.ndarray, v: np.ndarray, px: float, py: float
+    gx: List[float],
+    gy: List[float],
+    u: List[List[float]],
+    v: List[List[float]],
+    px: float,
+    py: float,
 ) -> Optional[Tuple[float, float]]:
     """The field at ``(px, py)``, bilinearly interpolated, or None if off the grid.
 
     Bilinear, not nearest: a streamline is an integral, and sampling the field in steps
     makes the curve visibly polygonal along the cell boundaries it crosses.
+
+    The grid and field come as nested lists: this runs four times per integration step on one
+    point at a time, where indexing an array costs far more than the arithmetic.
     """
     if not (gx[0] <= px <= gx[-1] and gy[0] <= py <= gy[-1]):
         return None
-    # `searchsorted` rather than a division: the grid is only guaranteed monotonic, not
+    # A binary search rather than a division: the grid is only guaranteed monotonic, not
     # evenly spaced, and matplotlib's streamplot accepts an uneven one.
-    i = int(np.clip(np.searchsorted(gx, px) - 1, 0, len(gx) - 2))
-    j = int(np.clip(np.searchsorted(gy, py) - 1, 0, len(gy) - 2))
+    i = min(max(bisect_left(gx, px) - 1, 0), len(gx) - 2)
+    j = min(max(bisect_left(gy, py) - 1, 0), len(gy) - 2)
     dx = gx[i + 1] - gx[i]
     dy = gy[j + 1] - gy[j]
     tx = 0.0 if dx == 0 else (px - gx[i]) / dx
     ty = 0.0 if dy == 0 else (py - gy[j]) / dy
 
-    def lerp(f: np.ndarray) -> float:
-        # f is indexed [row=y, col=x], matching the (ny, nx) shape meshgrid produces.
-        return float(
-            f[j, i] * (1 - tx) * (1 - ty)
-            + f[j, i + 1] * tx * (1 - ty)
-            + f[j + 1, i] * (1 - tx) * ty
-            + f[j + 1, i + 1] * tx * ty
+    def lerp(f: List[List[float]]) -> float:
+        # f is indexed [row=y][col=x], matching the (ny, nx) shape meshgrid produces.
+        low, high = f[j], f[j + 1]
+        return (
+            low[i] * (1 - tx) * (1 - ty)
+            + low[i + 1] * tx * (1 - ty)
+            + high[i] * (1 - tx) * ty
+            + high[i + 1] * tx * ty
         )
 
     return lerp(u), lerp(v)
 
 
 def _stream_trace(
-    gx: np.ndarray,
-    gy: np.ndarray,
-    u: np.ndarray,
-    v: np.ndarray,
+    gx: List[float],
+    gy: List[float],
+    u: List[List[float]],
+    v: List[List[float]],
     seed: Tuple[float, float],
     step: float,
     max_steps: int,
@@ -11878,7 +11898,7 @@ def _stream_trace(
                 break
 
             def unit(vec):
-                mag = np.hypot(vec[0], vec[1])
+                mag = float(np.hypot(vec[0], vec[1]))
                 # A stagnation point: the line has nowhere to go, and dividing by the
                 # magnitude would send it to infinity instead of stopping it.
                 return None if mag < 1e-12 else (vec[0] / mag, vec[1] / mag)
@@ -12077,7 +12097,7 @@ def streamplot(
     nx_cells = max(2, int(30 * dx_n))
     ny_cells = max(2, int(30 * dy_n))
     occupied = np.zeros((ny_cells, nx_cells), dtype=bool)
-    cell = ((gx[-1] - gx[0]) / nx_cells, (gy[-1] - gy[0]) / ny_cells)
+    cell = (float(gx[-1] - gx[0]) / nx_cells, float(gy[-1] - gy[0]) / ny_cells)
 
     if start_points is not None:
         seeds = _as_float_array(start_points, ndim=2, name="start_points")
@@ -12094,10 +12114,11 @@ def streamplot(
     max_steps = max(2, int(maxlength * span / max(step, 1e-12)))
 
     lines = []
+    field = (gx.tolist(), gy.tolist(), u_arr.tolist(), v_arr.tolist())
     for seed in seed_list:
         if not broken_streamlines:
             occupied[:] = False
-        pts = _stream_trace(gx, gy, u_arr, v_arr, seed, step, max_steps, occupied, cell)
+        pts = _stream_trace(*field, seed, step, max_steps, occupied, cell)
         if pts is None:
             continue
         if integration_direction != "both":
@@ -12121,7 +12142,7 @@ def streamplot(
                 float(
                     np.mean(
                         [
-                            np.hypot(*(_stream_sample(gx, gy, u_arr, v_arr, p[0], p[1]) or (0, 0)))
+                            np.hypot(*(_stream_sample(*field, float(p[0]), float(p[1])) or (0, 0)))
                             for p in pts[:: max(1, len(pts) // 8)]
                         ]
                     )
@@ -12617,8 +12638,7 @@ def axhline(
         >>> gplt.axhline(0, color="gray", linestyle="--")
 
     """
-    x0 = _axes_fraction_to_data(_get_or_create_plot(), "x", xmin)
-    x1 = _axes_fraction_to_data(_get_or_create_plot(), "x", xmax)
+    x0, x1 = _axes_fractions_to_data(_get_or_create_plot(), "x", xmin, xmax)
     artists = hlines(
         float(y), x0, x1, colors=color, linestyles=linestyle, linewidth=linewidth, label=label
     )
@@ -12654,8 +12674,7 @@ def axvline(
         >>> gplt.axvline(2.5, color="tab:red", label="threshold")
 
     """
-    y0 = _axes_fraction_to_data(_get_or_create_plot(), "y", ymin)
-    y1 = _axes_fraction_to_data(_get_or_create_plot(), "y", ymax)
+    y0, y1 = _axes_fractions_to_data(_get_or_create_plot(), "y", ymin, ymax)
     artists = vlines(
         float(x), y0, y1, colors=color, linestyles=linestyle, linewidth=linewidth, label=label
     )

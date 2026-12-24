@@ -7,6 +7,20 @@ for public releases.
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster, with the same output.** Compared with 0.3.0 pixel by pixel over the gallery and the documentation
+  examples:
+  - Building a figure of many artists no longer slows down with every one added: `errorbar` of 5,000 points
+    takes 0.25 s instead of 9.4 s, `stem` of 3,000 takes 45 ms instead of 350 ms. `streamplot` is 5x faster.
+  - The live window is no longer held under 50 fps while something is animating (the event loop slept 20 ms
+    before every frame), and a scene of hundreds of artists spends about half as long per frame.
+  - `savefig` of a figure with a title does not draw the data two or three times to place the title, which
+    halves the export of a large one, and surfaces are projected as arrays: the 1.6-million-triangle surface of
+    the gallery exports about ten times faster.
+  - GIF frames choose their colours on several threads, and are held in a third of the memory.
+- `tools/benchmark.py` times building and exporting typical figures, and checks that the pixels did not change.
+
 ## [0.3.0] - 2026-11-02
 
 The JOSS submission version: everything since 0.2.0, which was tagged but never published to PyPI.

@@ -62,8 +62,10 @@ import os
 import shutil
 import subprocess
 import warnings
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, List, Optional, Sequence, Union
+from typing import Any, Callable, Deque, Iterable, Iterator, List, Optional, Sequence, Union
 
 import numpy as np
 
@@ -386,6 +388,24 @@ def _chain_first(first: np.ndarray, rest: Iterator[np.ndarray]) -> Iterator[np.n
     yield from rest
 
 
+def map_frames(function: Callable[[Any], Any], frames: Iterable[Any]) -> Iterator[Any]:
+    """``map(function, frames)`` over a few threads, in order.
+
+    For Pillow's per-frame pixel work, which releases the GIL: choosing a GIF frame's 256
+    colours takes about as long as drawing the frame. At most two frames per thread are held
+    waiting, so a generator of frames is never run far ahead of the encoder.
+    """
+    workers = min(8, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        waiting: Deque[Any] = deque()
+        for frame in frames:
+            waiting.append(pool.submit(function, frame))
+            if len(waiting) >= 2 * workers:
+                yield waiting.popleft().result()
+        while waiting:
+            yield waiting.popleft().result()
+
+
 def write_gif(
     frames: FrameSource,
     path: Union[str, os.PathLike],
@@ -405,8 +425,8 @@ def write_gif(
     at this layer — it is the file format. Ask for MP4 if the timing has to be exact.
 
     Unlike the MP4 path this holds every frame in memory: Pillow's ``save_all`` needs the
-    whole list to build the shared palette. A thousand 1536x960 frames is roughly 4 GB of
-    ``Image`` objects, so long animations should go to MP4 or a PNG sequence.
+    whole list. They are held already reduced to 256 colours, a byte per pixel, so a thousand
+    1536x960 frames is roughly 1.5 GB and long animations should go to MP4 or a PNG sequence.
     """
     if not pillow_available():
         raise RuntimeError(
@@ -421,7 +441,13 @@ def write_gif(
     stream = iter_frames(frames, count)
     first = _require_frames(stream, resolved)
 
-    images = [Image.fromarray(frame, mode="RGB") for frame in _chain_first(first, stream)]
+    def palettise(frame: np.ndarray) -> Image.Image:
+        # The conversion ``save`` applies to an RGB frame, done here so that it can be shared
+        # out: the file that comes out is the same, byte for byte.
+        rgb = Image.fromarray(frame, mode="RGB")
+        return rgb.convert("P", palette=Image.Palette.ADAPTIVE)
+
+    images = list(map_frames(palettise, _chain_first(first, stream)))
     duration_ms = max(int(round(1000.0 / max(float(fps), 1e-6))), 1)
     images[0].save(
         resolved,

@@ -224,9 +224,7 @@ class Panel:
         """
         if self.ndim is not None:
             return int(self.ndim) == 3
-        return any(
-            str(getattr(layer, "layer_type", "")).endswith("3d") for layer in self.scene.layers
-        )
+        return self.scene.layers.has_3d()
 
     def set_ndim(self, ndim: Optional[int]) -> None:
         """Pin this panel to 2D or 3D, or pass ``None`` to go back to inferring it."""
