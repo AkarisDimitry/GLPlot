@@ -761,6 +761,35 @@ class DataSet:
         return True
 
 
+class StoreIndex:
+    """What a :class:`DataStore` holds, looked up instead of searched for.
+
+    For adding many datasets in one go: a dataset can be renamed or rebound by anyone at any
+    time, so an index is only good for as long as its maker is the one changing the store.
+    """
+
+    def __init__(self, datasets: Sequence[DataSet]) -> None:
+        self.by_layer: Dict[Any, DataSet] = {}
+        for dataset in datasets:
+            self.by_layer.setdefault(dataset.layer_id, dataset)
+        self.names = {dataset.name for dataset in datasets}
+        self._tried: Dict[str, int] = {}
+
+    def free_name(self, base: str) -> str:
+        """:func:`_next_available` over the names in the index."""
+        if base not in self.names:
+            return base
+        index = self._tried.get(base, 2)  # names are only ever added: lower ones stay taken
+        while f"{base} ({index})" in self.names:
+            index += 1
+        self._tried[base] = index
+        return f"{base} ({index})"
+
+    def note(self, dataset: DataSet) -> None:
+        self.names.add(dataset.name)
+        self.by_layer.setdefault(dataset.layer_id, dataset)
+
+
 class DataStore:
     """The workspace's collection of datasets, keyed by unique name."""
 
@@ -814,7 +843,7 @@ class DataStore:
                 return dataset
         return None
 
-    def from_layer(self, layer: Any) -> Optional[DataSet]:
+    def from_layer(self, layer: Any, index: Optional[StoreIndex] = None) -> Optional[DataSet]:
         """Build a DataSet backed by ``layer`` **and register it** in this store.
 
         Thin wrapper over :meth:`DataSet.from_layer` -- see there for the copy/write-back
@@ -823,13 +852,18 @@ class DataStore:
 
         If a dataset for this layer already exists it is returned as-is rather than
         duplicated, so repeated scene syncs are idempotent.
+
+        ``index`` is for adding layers by the thousand: searching the store for each one's
+        name and layer made opening the panels on a 20,000-line figure take 12 seconds.
         """
+        index = StoreIndex(self.datasets) if index is None else index
         layer_id = getattr(layer, "layer_id", None)
-        if layer_id is not None:
-            existing = self.get_by_layer_id(layer_id)
-            if existing is not None:
-                return existing
+        if layer_id is not None and layer_id in index.by_layer:
+            return index.by_layer[layer_id]
         dataset = DataSet.from_layer(layer)
         if dataset is None:
             return None
-        return self.add(dataset)
+        dataset.name = index.free_name(dataset.name)
+        self.datasets.append(dataset)
+        index.note(dataset)
+        return dataset

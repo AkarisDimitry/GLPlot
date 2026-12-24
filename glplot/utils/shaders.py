@@ -1293,6 +1293,9 @@ layout(location=0) in vec2 a_pos;
 // because a patch with one face_color (every bar, every fill_between, every pie wedge)
 // binds no colour buffer at all and this attribute would then be undefined.
 layout(location=1) in vec4 a_col;
+// Only in a buffer of many outlined patches (u_outline_pass == 2): the displacement of the
+// copy this corner belongs to, in framebuffer pixels, and whether it is part of an outline.
+layout(location=2) in vec3 a_push;
 uniform mat4  u_mvp;
 uniform vec4  u_color;
 uniform float u_alpha;
@@ -1307,6 +1310,8 @@ uniform vec4  u_window;   // (xmin, xmax, ymin, ymax) world space
 // grown by a disc. The copies go down *first* here, unlike in 3D -- see PatchRenderer.
 // 0 reproduces the pre-outline shader exactly: gl_Position is never touched.
 uniform int   u_outline_pass;
+uniform vec4  u_outline_color;
+uniform float u_outline_alpha;
 // Screen-space displacement of THIS copy, in framebuffer pixels.
 uniform vec2  u_outline_offset;
 // Framebuffer size of the current viewport, in px; converts u_outline_offset to NDC.
@@ -1315,9 +1320,10 @@ out vec4 v_col;
 void main() {
     vec2 world_pos = a_pos + u_layer_offset;
     gl_Position = u_mvp * vec4(world_pos, 0.0, 1.0);
-    if (u_outline_pass == 1) {
+    vec2 push = u_outline_pass == 2 ? a_push.xy : u_outline_offset;
+    if (u_outline_pass == 1 || (u_outline_pass == 2 && a_push.z > 0.5)) {
         // One framebuffer pixel is 2/viewport in NDC, and NDC is clip space divided by w.
-        gl_Position.xy += (u_outline_offset / max(u_viewport, vec2(1.0))) * 2.0 * gl_Position.w;
+        gl_Position.xy += (push / max(u_viewport, vec2(1.0))) * 2.0 * gl_Position.w;
     }
     // Must always write gl_ClipDistance when GL_CLIP_DISTANCE0-3 are enabled.
     // Undefined values cause random arrowhead/patch culling on macOS Metal.
@@ -1327,6 +1333,9 @@ void main() {
     gl_ClipDistance[3] = u_window.w - world_pos.y;
     v_col = u_use_vertex_color ? a_col : u_color;
     v_col.a *= u_alpha;
+    if (u_outline_pass == 2 && a_push.z > 0.5) {
+        v_col = vec4(u_outline_color.rgb, u_outline_color.a * u_outline_alpha);
+    }
 }
 """
 

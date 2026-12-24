@@ -29,12 +29,12 @@ def test_default_edge_has_no_opacity_of_its_own(func):
     assert layer.style.face_color[3] == pytest.approx(0.3)
 
 
-def test_the_exported_collection_has_an_unstroked_edge():
+def test_the_exported_band_has_an_unstroked_edge():
     gplt.fill_between(X, X, X + 1.0, alpha=0.3, color="tab:blue")
     ax = _build_preview_figure(gplt.get_engine()).axes[0]
-    (collection,) = ax.collections
-    assert np.all(collection.get_edgecolor()[:, 3] == 0.0)
-    assert np.all(collection.get_facecolor()[:, 3] == pytest.approx(0.3))
+    (band,) = ax.patches
+    assert band.get_edgecolor()[3] == 0.0
+    assert band.get_facecolor()[3] == pytest.approx(0.3)
 
 
 def test_an_explicit_edge_still_wins():

@@ -197,6 +197,15 @@ def install_recorder(monkeypatch, module, names: tuple[str, ...]) -> GLRecorder:
     monkeypatch.setattr(module, "glBufferSubData", noop, raising=False)
     monkeypatch.setattr(module, "glEnable", lambda cap: rec.state.append(("enable", int(cap))))
     monkeypatch.setattr(module, "glDisable", lambda cap: rec.state.append(("disable", int(cap))))
+    for name in (
+        "glEnableVertexAttribArray",
+        "glDisableVertexAttribArray",
+        "glVertexAttribPointer",
+        "glVertexAttrib1f",
+        "glVertexAttrib4f",
+        "glIsEnabled",
+    ):
+        monkeypatch.setattr(module, name, noop, raising=False)
     monkeypatch.setattr(module, "glUniformMatrix4fv", rec.uniform_matrix4fv)
     for n in (1, 2, 3, 4):
         for suffix in ("f", "i"):

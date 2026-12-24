@@ -89,6 +89,14 @@ def _rgba(
     return default
 
 
+def _skip_hidden(markers: object, count: int) -> None:
+    """Have a big scatter leave out the markers that end up wholly under later ones."""
+    from .hidden_markers import MIN_MARKERS, skip_hidden_markers
+
+    if count >= MIN_MARKERS:
+        skip_hidden_markers(markers)
+
+
 def _collapse_uniform_colors(colors: object) -> object:
     """One RGBA row when every row of ``colors`` is identical, otherwise ``colors`` untouched.
 
@@ -532,6 +540,91 @@ def _triangle_mesh_class() -> type:
     return TriangleMesh
 
 
+#: Layers drawn by a branch of their own in :func:`_draw_layers`, whatever type they have.
+_REBUILT_ARTISTS = {"contour_line", "contourf_fill", "contour", "contourf", "pcolormesh"}
+_IMAGE_ARTISTS = {"imshow", "specgram"}
+
+
+def _batch_kind(layer: object) -> Optional[str]:
+    """``"lines"`` or ``"bars"`` for a layer that can share an artist with its neighbours.
+
+    Only what one plain ``Line2D`` or ``Polygon`` would draw: a legend entry, an outline or a
+    hatch needs an artist of its own.
+    """
+    from .batched_artists import MAX_LINE_POINTS
+
+    if _legend_label(layer) is not None or layer.style.outline_enabled:
+        return None
+    if layer.layer_type == "polyline":
+        artist = layer.metadata.get("artist")
+        if (
+            layer.pts is not None
+            and 2 <= len(layer.pts) <= MAX_LINE_POINTS
+            and artist not in _REBUILT_ARTISTS
+            and artist not in _IMAGE_ARTISTS
+            and layer.metadata.get("artist_group") != "quiver"
+        ):
+            return "lines"
+    elif layer.layer_type == "patch":
+        if (
+            layer.metadata.get("artist") in ("bar", "barh")
+            and layer.vertices is not None
+            and len(layer.vertices) == 4
+            and not layer.metadata.get("hatch")
+            and layer.style.face_color is not None
+            and layer.style.face_color[3] > 0.0
+        ):
+            return "bars"
+    return None
+
+
+def _one_by_one(ax: object, layers):
+    """The layers :func:`_draw_layers` has to draw itself, in order.
+
+    Runs of short lines and of bars never reach it: each is added to ``ax`` as one artist when
+    its turn in the order comes.
+    """
+    from .batched_artists import grouped
+
+    for kind, members in grouped(layers, _batch_kind):
+        if kind is None or not _add_batch(ax, kind, members):
+            yield from members
+
+
+def _add_batch(ax: object, kind: str, layers: Sequence[object]) -> bool:
+    """Add ``layers`` to ``ax`` as one artist; False when they have to be drawn one by one."""
+    from .batched_artists import line_runs_class, polygon_runs_class
+
+    if kind == "lines":
+        runs = [np.asarray(layer.pts) for layer in layers]
+        if not np.isfinite(np.concatenate(runs)).all():
+            return False
+        colors = [_rgba(layer.style.color) for layer in layers]
+        _add_line(ax, line_runs_class()(runs, colors, [layer.style.line_width for layer in layers]))
+        return True
+
+    corners = np.stack([np.asarray(layer.vertices, dtype=float) for layer in layers])
+    if not np.isfinite(corners).all():
+        return False
+    faces = [_rgba(layer.style.face_color) for layer in layers]
+    edges = [_rgba(layer.style.edge_color, (0.2, 0.4, 0.8, 1.0)) for layer in layers]
+    # As a ``Patch`` does: an edge that is not seen has no width either.
+    widths = [layer.style.line_width if e[3] else 0.0 for layer, e in zip(layers, edges)]
+    bars = polygon_runs_class()(
+        [],
+        facecolors=faces,
+        edgecolors=edges,
+        linewidths=widths,
+        capstyle="butt",
+        joinstyle="miter",
+        zorder=1,
+    )
+    _set_polygons(bars, corners)
+    ax.add_collection(bars, autolim=False)
+    ax.update_datalim(corners.reshape(-1, 2))
+    return True
+
+
 def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> None:
     """Draw one panel's layers into ``ax``.
 
@@ -548,8 +641,20 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
     from matplotlib.patches import Polygon
 
     from ..core.camera3d import SYSTEM_3D_ARTISTS
+    from .batched_artists import (
+        MAX_LINE_POINTS,
+        MIN_BATCH,
+        band_class,
+        band_edges,
+        band_pieces,
+        cell_grid,
+        line_runs_class,
+    )
 
-    for layer in layers:
+    # ``legend(loc="best")`` counts the artists it would cover, one by one.
+    placed_by_overlap = (getattr(engine, "legend_style", None) or {}).get("loc") in ("best", 0)
+    batching = not has_3d and not placed_by_overlap
+    for layer in _one_by_one(ax, layers) if batching else layers:
         if not layer.style.visible:
             continue
         # GLPlot's own 3D box, floor, grid and tick marks are chrome, and matplotlib's 3D
@@ -576,7 +681,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
             # A marker's outline is its edge, which matplotlib takes as a keyword pair
             # rather than as a path effect. `_outline_edge_kwargs` is empty for a layer with
             # no outline, so the call is character-for-character the historical one.
-            ax.scatter(
+            markers = ax.scatter(
                 verts[:, 0],
                 verts[:, 1],
                 verts[:, 2],
@@ -586,6 +691,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 label=_legend_label(layer),
                 **_outline_edge_kwargs(layer.style),
             )
+            _skip_hidden(markers, len(verts))
             continue
         if layer.layer_type == "wireframe3d" and layer.vertices is not None:
             verts = layer.vertices.reshape(-1, 2, 3)
@@ -608,7 +714,16 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
             # artists per frame and an animation of it minutes long.
             had_data = ax.has_data()
             runs = _segment_runs(verts)
-            for idx, run in enumerate(runs):
+            separate = runs
+            plain = not layer.style.outline_enabled
+            if plain and len(runs) > MIN_BATCH and max(map(len, runs)) <= MAX_LINE_POINTS:
+                # The edges of a ``bar3d``: thousands of runs of two points. The first keeps an
+                # artist of its own, for the legend.
+                separate = runs[:1]
+                rest = line_runs_class()(
+                    runs[1:], [color] * (len(runs) - 1), [line_width] * (len(runs) - 1)
+                )
+            for idx, run in enumerate(separate):
                 line = Line2D(
                     run[:, 0],
                     run[:, 1],
@@ -621,6 +736,10 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 _apply_outline(line, layer.style, line_width)
                 if overlay:
                     line.set_zorder(_OVERLAY_ZORDER)
+            if separate is not runs:
+                ax.add_line(rest)
+                if overlay:
+                    rest.set_zorder(_OVERLAY_ZORDER)
             if runs:
                 # The box is refitted once for the layer. ``ax.plot`` refits it per line, which
                 # for the edges of a ``bar3d`` was most of the export.
@@ -750,7 +869,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
             if clabel_kwargs is not None:
                 ax.clabel(contour_set, **clabel_kwargs)
             continue
-        if layer.metadata.get("artist") == "imshow":
+        if layer.metadata.get("artist") in _IMAGE_ARTISTS and "matrix" in layer.metadata:
             xmin, xmax, ymin, ymax = layer.metadata["extent"]
             im_matrix = layer.metadata["matrix"]
             # A true-color RGB(A) image carries its own per-pixel colour and has no
@@ -828,7 +947,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
             # A size the caller *did* choose is still passed through untouched, so no
             # existing figure that tuned `s=` moves.
             explicit = layer.metadata.get("size_is_explicit", True)
-            ax.scatter(
+            markers = ax.scatter(
                 pts[:, 0],
                 pts[:, 1],
                 c=_collapse_uniform_colors(layer.colors),
@@ -841,6 +960,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 label=_legend_label(layer),
                 **_outline_edge_kwargs(layer.style),
             )
+            _skip_hidden(markers, len(pts))
         elif layer.layer_type == "patch" and layer.vertices is not None:
             fc = _rgba(layer.style.face_color, (0.2, 0.4, 0.8, 0.35))
             ec = _rgba(layer.style.edge_color, (0.2, 0.4, 0.8, 1.0))
@@ -862,10 +982,40 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                     _apply_outline(patch, layer.style, layer.style.line_width)
                 _add_polygon(ax, patch, layer.vertices)
             elif layer.indices is not None and getattr(layer, "mode", "strip") == "triangles":
-                from matplotlib.collections import PolyCollection
+                from matplotlib.collections import PolyCollection, QuadMesh
+
+                grid = None
+                if not layer.style.outline_enabled and not layer.metadata.get("hatch"):
+                    grid = cell_grid(layer)
+                if grid is not None:
+                    # Cells that share their sides, filled up to them and no further. As
+                    # separate triangles each needs a stroke of its own colour to close the
+                    # hairline gaps, and that stroke covers a pixel of its neighbours.
+                    mesh = QuadMesh(
+                        grid[0],
+                        antialiased=False,
+                        shading="flat",
+                        facecolors=grid[1],
+                    )
+                    ax.add_collection(mesh, autolim=False)
+                    if _legend_label(layer) is not None:
+                        # matplotlib has no legend entry for a mesh; its first cell stands in.
+                        first = np.asarray(layer.colors[:1], dtype=float)
+                        ax.add_collection(
+                            PolyCollection(
+                                [],
+                                facecolors=first,
+                                edgecolors=first,
+                                linewidths=layer.style.line_width,
+                                label=_legend_label(layer),
+                            ),
+                            autolim=False,
+                        )
+                    ax.update_datalim(np.asarray(layer.vertices, dtype=float))
+                    getattr(ax, "_request_autoscale_view", ax.autoscale_view)()
+                    continue
 
                 tris = np.asarray(layer.indices, dtype=int).reshape(-1, 3)
-                polys = layer.vertices[tris]
                 # A patch that carries per-vertex colours (a hexbin's hexagons, a
                 # pcolor's cells, a tripcolor's faces) must export with those colours,
                 # not one `face_color`. Without this the PNG comes out a single flat
@@ -899,7 +1049,23 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                     and edge_colors[0] is ec
                     and layer.style.line_width > 0
                 )
-                if chosen_edge:
+                band = None
+                if not hatched and (chosen_edge or ec[3] == 0.0) and isinstance(face_colors, list):
+                    if fc[3] >= 0.999 or chosen_edge or not layer.style.outline_enabled:
+                        band = band_pieces(layer.vertices, layer.indices)
+                if band is not None:
+                    # A ``fill_between`` is one shape. Triangle by triangle, every inner side is
+                    # antialiased twice: a translucent band came out striped, and the more
+                    # points it had the further its colour drifted from the one asked for.
+                    corners = np.asarray(layer.vertices, dtype=float)
+                    shape = band_class()(
+                        band, facecolor=fc, edgecolor="none", label=_legend_label(layer)
+                    )
+                    _add_polygon(ax, shape, corners[layer.indices[0] : layer.indices.max() + 1])
+                    if not chosen_edge:
+                        continue
+                    outline_segments = band_edges(band)
+                elif chosen_edge:
                     outline_segments = _boundary_segments(layer.vertices, tris)
                     collection_style["linewidths"] = 0.0
                     collection_style.setdefault("edgecolors", [ec])
@@ -928,13 +1094,14 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                         )
                         continue
                     collection_style = dict(edgecolors=[fc], linewidths=0.6)
-                coll = PolyCollection(
-                    [],
-                    facecolors=face_colors,
-                    label=_legend_label(layer),
-                    **collection_style,
-                )
-                _set_polygons(coll, polys)
+                if band is None:
+                    coll = PolyCollection(
+                        [],
+                        facecolors=face_colors,
+                        label=_legend_label(layer),
+                        **collection_style,
+                    )
+                    _set_polygons(coll, layer.vertices[tris])
                 if outline_segments is not None and len(outline_segments):
                     from matplotlib.collections import LineCollection
 
@@ -950,6 +1117,8 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 # A silhouette around each triangle, which is what the GL dilation gives a
                 # triangle-mode patch too -- the seams between adjacent triangles are the
                 # one place the two disagree, and only when the outline is on.
+                if band is not None:
+                    continue
                 if not layer.metadata.get("edge_as_outline"):
                     _apply_outline(coll, layer.style, layer.style.line_width)
                 ax.add_collection(coll)
@@ -1883,7 +2052,7 @@ def _vertex_count(ax: object) -> int:
             continue
         if total > SKETCH_DATA_BUDGET:
             break
-    return total + 4 * len(ax.patches)
+    return total + sum(getattr(patch, "vertex_count", 4) for patch in ax.patches)
 
 
 def _apply_sketch(ax: object, sketch: object) -> None:

@@ -53,6 +53,12 @@ class RenderContext:
     # exact view. See ScatterRenderer._capture_scale_stride.
     capture_scale: float = 1.0
 
+    # Whether the view or the scene is still changing. A renderer may then draw a cheaper
+    # stand-in for a very large layer; the engine asks for one more frame with this False
+    # once things have been still for a moment, and that is the picture that stays on screen.
+    # False by default: a one-off render (an export, a snapshot) is always at full detail.
+    moving: bool = False
+
     # Orthographic specialization (skip 4x4 matrix multiplication in hot paths)
     ndc_scale: Tuple[float, float] = (1.0, 1.0)
     ndc_offset: Tuple[float, float] = (0.0, 0.0)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import ctypes as C
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 from OpenGL.GL import *
@@ -19,6 +19,7 @@ from ..utils.shaders import (
     marker_shape_index,
 )
 from .base import GLScatterBuffers
+from .visible import CHUNK, chunk_bounds, visible_runs
 
 if TYPE_CHECKING:
     from ..core.context import RenderContext
@@ -39,6 +40,24 @@ SELECTION_OUTLINE_WIDTH_PX = 2.0
 #: A highlight must not inherit a nearly-transparent layer alpha: at alpha=0.05 the
 #: selection would be invisible and the user would think the click missed.
 SELECTION_MIN_ALPHA = 0.9
+
+
+def _shared_row(rows: np.ndarray) -> Optional[Tuple[float, ...]]:
+    """The one row every row of float32 ``rows`` equals, bit for bit, or None."""
+    if rows.ndim == 1:
+        return tuple(float(v) for v in rows)
+    # Two rows settle it for nearly every array that is not uniform. The rest is compared a
+    # stretch at a time, as integers: 4 ms at 10M rows, where a minimum and a maximum take 160.
+    if len(rows) == 0 or rows[0].tobytes() != rows[-1].tobytes():
+        return None
+    bits = np.ascontiguousarray(rows).view(np.uint32)
+    step = min(len(rows), 65536)
+    expected = np.repeat(bits[:1], step, axis=0)
+    for at in range(0, len(bits), step):
+        stretch = bits[at : at + step]
+        if not np.array_equal(stretch, expected[: len(stretch)]):
+            return None
+    return tuple(float(v) for v in rows[0])
 
 
 class ScatterRenderer:
@@ -167,58 +186,133 @@ class ScatterRenderer:
         glBindVertexArray(0)
         return GLScatterBuffers(vao=vao, vbo_pts=vbo_pts, vbo_col=vbo_col, vbo_size=vbo_size)
 
-    def update_gpu_data(self, layer: ScatterLayer, bufs: GLScatterBuffers) -> None:
-        """Upload semantic points and colors to GPU buffers."""
-        if layer.pts is None or len(layer.pts) == 0:
-            return
-
-        # Upload Positions. `layer.pts` itself is never touched -- it is the Data panel's and
+    def _gpu_points(self, layer: ScatterLayer) -> np.ndarray:
+        """The points as the shader sees them: ``layer.pts``, through the axis scales."""
+        # `layer.pts` itself is never touched -- it is the Data panel's and
         # CSV export's single source of raw truth -- so a log axis transforms a throwaway
         # copy here, at upload time, rather than the stored array. Non-positive values become
         # NaN, which the GPU naturally drops (the same convention a manual NaN gap uses).
         scale_x = getattr(self.options, "axis_scale_x", "linear")
         scale_y = getattr(self.options, "axis_scale_y", "linear")
         if scale_x == "linear" and scale_y == "linear":
-            gpu_pts = layer.pts
-        else:
-            params_x = getattr(self.options, "axis_scale_params_x", None)
-            params_y = getattr(self.options, "axis_scale_params_y", None)
-            gpu_pts = np.column_stack(
-                [
-                    _scale_forward(layer.pts[:, 0], scale_x, params_x),
-                    _scale_forward(layer.pts[:, 1], scale_y, params_y),
-                ]
-            ).astype(np.float32)
+            return layer.pts
+        params_x = getattr(self.options, "axis_scale_params_x", None)
+        params_y = getattr(self.options, "axis_scale_params_y", None)
+        return np.column_stack(
+            [
+                _scale_forward(layer.pts[:, 0], scale_x, params_x),
+                _scale_forward(layer.pts[:, 1], scale_y, params_y),
+            ]
+        ).astype(np.float32)
+
+    def update_gpu_data(self, layer: ScatterLayer, bufs: GLScatterBuffers) -> None:
+        """Upload semantic points and colors to GPU buffers."""
+        if layer.pts is None or len(layer.pts) == 0:
+            return
+
+        gpu_pts = self._gpu_points(layer)
         glBindBuffer(GL_ARRAY_BUFFER, bufs.vbo_pts)
         glBufferData(GL_ARRAY_BUFFER, gpu_pts.nbytes, gpu_pts, GL_STATIC_DRAW)
 
-        # Upload Colors
+        # Upload Colors. One colour for the whole layer -- given as a single row, or as the same
+        # row N times over, which is how `scatter(color=...)` stores it -- goes to the shader as
+        # a constant attribute: the same number, without 16 bytes per point of GPU memory.
+        bufs.flat_color = None
         if layer.colors is not None:
-            # If colors are provided as a single color, broadcast it
-            if layer.colors.ndim == 1 and len(layer.colors) == 4:
-                cols = np.tile(layer.colors, (len(layer.pts), 1)).astype(np.float32)
+            cols = layer.colors.astype(np.float32, copy=False)
+            shared = _shared_row(cols)
+            if shared is not None and len(shared) == 4:
+                bufs.flat_color = shared
             else:
-                cols = layer.colors.astype(np.float32)
-
-            glBindBuffer(GL_ARRAY_BUFFER, bufs.vbo_col)
-            glBufferData(GL_ARRAY_BUFFER, cols.nbytes, cols, GL_STATIC_DRAW)
+                glBindBuffer(GL_ARRAY_BUFFER, bufs.vbo_col)
+                glBufferData(GL_ARRAY_BUFFER, cols.nbytes, cols, GL_STATIC_DRAW)
 
         # Per-point size multipliers. `layer.sizes` holds absolute per-point sizes in the same
         # units as `style.point_size`; dividing by that base makes them a multiplier the shader
         # applies as `u_size * a_size` (the base cancels, so the on-screen size is absolute).
-        # None -> a flat 1.0, i.e. every point takes the uniform `u_size`.
+        # None -> a constant 1.0, i.e. every point takes the uniform `u_size`.
         n = len(layer.pts)
         sizes = getattr(layer, "sizes", None)
         if sizes is not None and len(sizes) == n:
             base = float(layer.style.point_size) or 1.0
             mult = (np.asarray(sizes, dtype=np.float32) / base).astype(np.float32)
+            glBindBuffer(GL_ARRAY_BUFFER, bufs.vbo_size)
+            glBufferData(GL_ARRAY_BUFFER, mult.nbytes, mult, GL_STATIC_DRAW)
+            bufs.flat_size = False
         else:
-            mult = np.ones(n, dtype=np.float32)
-        glBindBuffer(GL_ARRAY_BUFFER, bufs.vbo_size)
-        glBufferData(GL_ARRAY_BUFFER, mult.nbytes, mult, GL_STATIC_DRAW)
+            bufs.flat_size = True
 
         bufs.count = len(layer.pts)
+        bufs.lod_count = 0  # the strided subset was picked for the previous point count
+        bufs.chunks = None
+        bufs.draws = 0
         layer.dirty.gpu_dirty = False
+
+    @staticmethod
+    def _extent(layer: ScatterLayer) -> Tuple[float, float, float, float]:
+        """``(xmin, xmax, ymin, ymax)`` of the points, remembered with the array it was read off.
+
+        Asked for on every frame; four passes over 10M points are 8 ms, more than drawing the
+        few of them left in view after zooming in. Redone when the points are replaced or
+        flagged for upload, the signal that makes the buffers follow an in-place edit.
+        """
+        pts = layer.pts
+        known = getattr(layer, "_lod_extent", None)
+        if known is not None and known[0] is pts and not layer.dirty.gpu_dirty:
+            return known[1]
+        x, y = pts[:, 0], pts[:, 1]
+        extent = (float(np.min(x)), float(np.max(x)), float(np.min(y)), float(np.max(y)))
+        layer._lod_extent = (pts, extent)
+        return extent
+
+    def _bind_constants(self, bufs: GLScatterBuffers) -> None:
+        """Point colour and size at their buffers, or at the one value every point shares.
+
+        Called with the layer's VAO bound, before every draw: whether an array is enabled is
+        the VAO's, but the constant that stands in for it belongs to the context.
+        """
+        if bufs.flat_color is not None:
+            glDisableVertexAttribArray(1)
+            glVertexAttrib4f(1, *bufs.flat_color)
+        else:
+            glEnableVertexAttribArray(1)
+        if bufs.flat_size:
+            glDisableVertexAttribArray(2)
+            glVertexAttrib1f(2, 1.0)
+        else:
+            glEnableVertexAttribArray(2)
+
+    def _draw_points(self, layer: ScatterLayer, bufs: GLScatterBuffers, ctx: RenderContext) -> None:
+        """Submit the points this view needs. The program, uniforms and VAO are already bound.
+
+        Zoomed far out, a strided subset through an index buffer (:meth:`_ensure_lod`);
+        otherwise every stretch of the array that reaches into the window, in order.
+        """
+        self._bind_constants(bufs)
+        stride = self._ensure_lod(layer, bufs, ctx)
+        if stride > 1 and bufs.vbo_lod and bufs.lod_count > 0:
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bufs.vbo_lod)
+            glDrawElements(GL_POINTS, bufs.lod_count, GL_UNSIGNED_INT, None)
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
+            return
+        for first, count in self._runs(layer, bufs, ctx):
+            glDrawArrays(GL_POINTS, first, count)
+
+    def _runs(
+        self, layer: ScatterLayer, bufs: GLScatterBuffers, ctx: RenderContext
+    ) -> List[Tuple[int, int]]:
+        """``(first, count)`` of each stretch of the buffer to draw, in order."""
+        everything = [(0, bufs.count)]
+        bufs.draws += 1
+        # Not on the first draw of an upload: data replaced every frame would pay for the
+        # bounds each time and never use them twice. Nor without the clip planes, which are
+        # what makes a point outside the window invisible.
+        if bufs.count < 4 * CHUNK or bufs.draws < 2 or not glIsEnabled(GL_CLIP_DISTANCE0):
+            return everything
+        if bufs.chunks is None:
+            bufs.chunks = chunk_bounds(self._gpu_points(layer))
+        runs = visible_runs(bufs.chunks, bufs.count, ctx.window_world, layer.translation)
+        return everything if runs is None else runs
 
     def _lod_stride(self, layer: ScatterLayer, ctx: RenderContext) -> int:
         """Power-of-two decimation stride for a point cloud at the current zoom, or 1.
@@ -235,8 +329,7 @@ class ScatterRenderer:
         n = 0 if pts is None else len(pts)
         if n < 4096 or not getattr(self.options, "lod_enabled", True):
             return 1  # small clouds are never worth decimating
-        xmin, ymin = float(np.min(pts[:, 0])), float(np.min(pts[:, 1]))
-        xmax, ymax = float(np.max(pts[:, 0])), float(np.max(pts[:, 1]))
+        xmin, xmax, ymin, ymax = self._extent(layer)
         l, r, b, t = ctx.window_world
         sx = ctx.fb_width / max(r - l, 1e-12)
         sy = ctx.fb_height / max(t - b, 1e-12)
@@ -356,16 +449,9 @@ class ScatterRenderer:
 
         glUniform2f(self.u_offset, *layer.translation)
 
-        # 3. Draw call. Zoom-out LOD: draw a strided subset through an index buffer when the
-        # cloud is oversampled for its on-screen size; full draw otherwise.
+        # 3. Draw call.
         glBindVertexArray(layer._gl.vao)
-        stride = self._ensure_lod(layer, layer._gl, ctx)
-        if stride > 1 and layer._gl.vbo_lod and layer._gl.lod_count > 0:
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, layer._gl.vbo_lod)
-            glDrawElements(GL_POINTS, layer._gl.lod_count, GL_UNSIGNED_INT, None)
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
-        else:
-            glDrawArrays(GL_POINTS, 0, layer._gl.count)
+        self._draw_points(layer, layer._gl, ctx)
 
         # 4. Selection highlight — re-draws ONLY the selected points, on top.
         self._draw_selection_highlight(layer, ctx, effective_size)
@@ -659,13 +745,7 @@ class ScatterRenderer:
         # 3. Draw call, with the same zoom-out LOD as the exact pass (accumulating 1M+ points
         # every frame is what makes density heavy when zoomed out).
         glBindVertexArray(layer._gl.vao)
-        stride = self._ensure_lod(layer, layer._gl, ctx)
-        if stride > 1 and layer._gl.vbo_lod and layer._gl.lod_count > 0:
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, layer._gl.vbo_lod)
-            glDrawElements(GL_POINTS, layer._gl.lod_count, GL_UNSIGNED_INT, None)
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
-        else:
-            glDrawArrays(GL_POINTS, 0, layer._gl.count)
+        self._draw_points(layer, layer._gl, ctx)
 
         # Cleanup
         glBindVertexArray(0)

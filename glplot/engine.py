@@ -5,7 +5,7 @@ import math
 import sys
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import glfw
 import numpy as np
@@ -283,6 +283,11 @@ class GPULinePlot:
         self.picked_info: Optional[dict] = None
         self.mouse_world: Optional[Tuple[float, float]] = None
         self._last_perf_t = time.perf_counter()
+
+        #: Whether the scene changed recently, and when that stops being true. See
+        #: :meth:`_track_motion`.
+        self._scene_moving = False
+        self._settle_at = 0.0
 
         self.effects = EffectManager(self)
         self._shim_cache: Dict[str, BaseLayer] = {}
@@ -1510,6 +1515,33 @@ class GPULinePlot:
         self.scene.strips.append(StripDataset(pts=pts, color=color))
         self.frame.dirty_scene = True
 
+    def add_line_strips(
+        self,
+        lines: np.ndarray,
+        color: Tuple[float, float, float, float],
+        widths: Sequence[float],
+        label: Optional[str] = None,
+    ) -> List[PolylineLayer]:
+        """:meth:`add_line_strip` for each line of ``lines``, an ``(M, K, 2)`` float32 array.
+
+        Returns the new layers. ``label`` goes to the first.
+        """
+        scene = self.scene
+        first = len(scene.layers)
+        layers = []
+        for i, (pts, width) in enumerate(zip(lines, widths)):
+            named = label if i == 0 else None
+            layer = PolylineLayer(
+                pts=pts, color=color, width=width, label=named or f"Polyline {first + i}"
+            )
+            if not named:
+                layer.metadata["auto_label"] = True
+            layers.append(layer)
+        scene.layers.extend(layers)
+        scene.strips.extend(StripDataset(pts=layer.pts, color=color) for layer in layers)
+        self.frame.dirty_scene = True
+        return layers
+
     def add_patch(
         self,
         vertices: np.ndarray,
@@ -2283,6 +2315,16 @@ class GPULinePlot:
         if self.scene.lines.count > 0:
             self.exact_renderer.upload(self.scene.lines)
 
+    def _prepare_picking(self) -> None:
+        """Give each layer the buffers the pick pass draws it from.
+
+        A layer drawn as part of a run (``renderers.batch``) has none of its own until
+        somebody points at it.
+        """
+        batcher = getattr(self.renderer_manager, "batcher", None)
+        if batcher is not None:
+            batcher.give_buffers(self.scene.layers)
+
     def _reset_layer_gl_state(self) -> None:
         """Forget context-owned layer handles and request a fresh GPU upload.
 
@@ -2651,6 +2693,7 @@ class GPULinePlot:
             lod_keep_prob=prob,
             is_density=self.display_density,
             time=time.perf_counter(),
+            moving=self._scene_moving,
         )
 
         # 2. Draw using the new RendererManager (Modular Architecture)
@@ -2765,6 +2808,7 @@ class GPULinePlot:
             lod_keep_prob=prob,
             is_density=self.display_density,
             time=time.perf_counter(),
+            moving=True,
             capture_scale=float(max(capture_scale, 1.0)),
         )
 
@@ -2914,6 +2958,8 @@ class GPULinePlot:
                 self.cache.active = False
                 self.frame.dirty_scene = True
 
+            self._track_motion(t_now)
+
             need_render = (
                 not self.options.reactive_rendering
                 or self.frame.dirty_scene
@@ -2958,6 +3004,9 @@ class GPULinePlot:
 
             t_scene_start = time.perf_counter()
             if self.frame.dirty_scene or not self.effects.any_post_enabled():
+                for renderer in self.renderer_manager.renderers.values():
+                    if hasattr(renderer, "drew_reduced"):
+                        renderer.drew_reduced = False  # about what is on screen from here on
                 self.effects.begin_scene()
 
                 self.effects.draw_background()
@@ -3053,6 +3102,33 @@ class GPULinePlot:
                 self.frame.dirty_scene = True
 
         self.effects.shutdown()
+
+    #: How long the scene has to stay unchanged before it is redrawn at full detail, seconds.
+    _SETTLE_DELAY = 0.25
+
+    def _track_motion(self, now: float) -> None:
+        """Decide whether this iteration's frame is one of a series or the one that stays.
+
+        While the scene keeps changing -- a drag, a zoom, an animation, a slider -- frames are
+        drawn with ``RenderContext.moving`` set, which lets a line of millions of points use its
+        reduced form (:meth:`~glplot.renderers.polyline.PolylineRenderer._reduction`). Once
+        nothing has changed for :attr:`_SETTLE_DELAY` that is over, and if the picture on
+        screen was a reduced one it is drawn again, whole. It is then kept and reused by every
+        interface-only redraw, so full detail costs one frame and not one per mouse move.
+        """
+        if (
+            self.frame.dirty_scene
+            or self.interaction.drag_active
+            or self.interaction.right_drag_active
+            or self.cache.active
+        ):
+            self._scene_moving = True
+            self._settle_at = now + self._SETTLE_DELAY
+        elif self._scene_moving and now >= self._settle_at:
+            self._scene_moving = False
+            renderers = getattr(getattr(self, "renderer_manager", None), "renderers", None) or {}
+            if any(getattr(renderer, "drew_reduced", False) for renderer in renderers.values()):
+                self.frame.dirty_scene = True
 
     def _refinement_pending(self) -> bool:
         """Whether any renderer drew a reduced-quality frame and wants a full one.
@@ -3193,6 +3269,7 @@ class GPULinePlot:
         # The pick target must hold the CURRENT view before it is read back --
         # the deferred pass may never have run for this view, or may hold an
         # older one. Same order as _run_picking_pass: draw, then read.
+        self._prepare_picking()
         self.picking.draw_pick_scene(self.scene, self.exact_renderer.buffers, mvp, window)
         hits = self.picking.pick_rect_readback(
             px * dpr_x, py * dpr_y, mx * dpr_x, my * dpr_y, self.scene
@@ -3586,6 +3663,7 @@ class GPULinePlot:
         py = my * dpr_y
 
         # 1. Render scene to picking buffer
+        self._prepare_picking()
         self.picking.draw_pick_scene(self.scene, self.exact_renderer.buffers, mvp, window)
 
         # 2. Read back hit result at cursor (in pixel coords)

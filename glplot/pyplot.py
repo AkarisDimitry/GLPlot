@@ -7174,41 +7174,39 @@ def _fill_between_geometry(
     # run's triangles may reference, so a run has to own a contiguous slice of the buffer.
     verts: list = []
     indices: list = []
+    base = 0
     for first, last in _true_runs(seg):
-        nodes = range(first, last + 2)  # the run's segments span points first .. last+1
-        xs = [float(x[i]) for i in nodes]
-        top = [float(y1[i]) for i in nodes]
-        bot = [float(y2[i]) for i in nodes]
+        nodes = slice(first, last + 2)  # the run's segments span points first .. last+1
+        run = np.stack([np.stack([x[nodes], y1[nodes]], 1), np.stack([x[nodes], y2[nodes]], 1)], 1)
+        run = run.astype(np.float64)  # (points, top/bottom, x/y)
 
         if interpolate:
             # The excluded segment on each side may hold the crossing this run is really
             # bounded by. Where it does, the band closes there instead of at the last
             # sample -- and it closes to a *point*, since that is where the curves meet.
             head = _curve_crossing(x, y1, y2, first - 1) if first > 0 else None
-            if head is not None:
-                xs.insert(0, head[0])
-                top.insert(0, head[1])
-                bot.insert(0, head[1])
             tail = _curve_crossing(x, y1, y2, last + 1) if last + 1 < n - 1 else None
+            ends = [np.array([[p, p]]) for p in (head, tail) if p is not None]
+            if head is not None:
+                run = np.concatenate([ends.pop(0), run])
             if tail is not None:
-                xs.append(tail[0])
-                top.append(tail[1])
-                bot.append(tail[1])
+                run = np.concatenate([run, ends.pop()])
 
-        base = len(verts)
-        for xi, ti, bi in zip(xs, top, bot):
-            verts.append((xi, ti))
-            verts.append((xi, bi))
-        for i in range(len(xs) - 1):
-            t0, b0, t1, b1 = base + 2 * i, base + 2 * i + 1, base + 2 * i + 2, base + 2 * i + 3
-            indices += [t0, b0, b1, t0, b1, t1]
+        verts.append(run.reshape(-1, 2))
+        t0 = base + 2 * np.arange(len(run) - 1)
+        indices.append((t0[:, None] + _BAND_SEGMENT).ravel())
+        base += 2 * len(run)
 
     if not verts:
         return np.empty((0, 2), dtype=np.float32), np.empty((0,), dtype=np.uint32)
     return (
-        np.ascontiguousarray(verts, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
+        np.ascontiguousarray(np.concatenate(verts), dtype=np.float32),
+        np.concatenate(indices).astype(np.uint32),
     )
+
+
+#: The two triangles of one segment of a band, over vertices ``top, bottom, top, bottom``.
+_BAND_SEGMENT = np.array([0, 1, 3, 0, 3, 2])
 
 
 def _true_runs(mask: np.ndarray) -> list:
@@ -10845,17 +10843,19 @@ def xcorr(
     a = np.asarray(detrend_func(a), dtype=np.float64)
     b = np.asarray(detrend_func(b), dtype=np.float64)
 
-    correls = np.correlate(a, b, mode="full")
-    if normed:
-        correls = correls / np.sqrt(np.dot(a, a) * np.dot(b, b))
-
     n = len(a)
     if maxlags is None:
         maxlags = n - 1
     if maxlags >= n or maxlags < 1:
         raise ValueError(f"xcorr(): maxlags must be in 1..{n - 1}, got {maxlags}")
     lags = np.arange(-maxlags, maxlags + 1)
-    correls = correls[n - 1 - maxlags : n + maxlags]
+    # ``np.correlate`` works out every lag there is, one dot product each: for ten lags of a
+    # 100,000-sample signal, 200,000 of them. Only those asked for are taken here.
+    correls = np.array(
+        [np.dot(a[max(k, 0) : n + min(k, 0)], b[max(-k, 0) : n - max(k, 0)]) for k in lags.tolist()]
+    )
+    if normed:
+        correls = correls / np.sqrt(np.dot(a, a) * np.dot(b, b))
 
     if usevlines:
         line = vlines(lags, 0, correls, color=color, label=label, **kwargs)
@@ -12544,20 +12544,36 @@ def hlines(
     xmin_arr = np.broadcast_to(np.asarray(xmin, dtype=np.float32), y_arr.shape)
     xmax_arr = np.broadcast_to(np.asarray(xmax, dtype=np.float32), y_arr.shape)
     colors = _styled_default(_get_or_create_plot(), colors, "k", role="ink")
-    artists = []
-    for idx, (yy, x0, x1) in enumerate(zip(y_arr, xmin_arr, xmax_arr)):
-        artists.extend(
-            plot(
-                [x0, x1],
-                [yy, yy],
-                color=colors,
-                linestyle=linestyles,
-                linewidth=linewidth,
-                label=label if idx == 0 else None,
-            )
-        )
-        artists[-1].metadata["artist"] = "hline"
-    return artists
+    ends = np.stack([np.stack([xmin_arr, y_arr], -1), np.stack([xmax_arr, y_arr], -1)], -2)
+    return _add_segments(ends.reshape(-1, 2, 2), "hline", colors, linestyles, linewidth, label)
+
+
+def _add_segments(
+    ends: np.ndarray,
+    artist: Union[str, Sequence[str]],
+    color: ColorLike,
+    linestyle: Optional[str],
+    linewidth: Union[float, np.ndarray],
+    label: Optional[str] = None,
+) -> list:
+    """One line layer per row of ``ends``, ``(M, 2 points, x/y)``, all in one colour.
+
+    What ``plot()`` makes of each segment, without its reading of the arguments: error bars
+    call this for six segments a point, and that reading was most of the time they took.
+    ``artist`` and ``linewidth`` may give one value per segment.
+    """
+    if linestyle in (None, "", "None", "none", " "):
+        return []
+    plot_obj = _get_or_create_plot()
+    rgba = tuple(_normalize_rgba(color, n=None))
+    ends = np.ascontiguousarray(ends, dtype=np.float32)
+    artists_ = [artist] * len(ends) if isinstance(artist, str) else artist
+    widths = np.broadcast_to(np.asarray(linewidth, dtype=float), (len(ends),)).tolist()
+    layers = plot_obj.add_line_strips(ends, rgba, widths, label=label)
+    for layer, name in zip(layers, artists_):
+        layer.metadata.update({"linestyle": linestyle, "artist": name, "explicit_color": True})
+    _set_dirty(plot_obj)
+    return layers
 
 
 def vlines(
@@ -12591,20 +12607,8 @@ def vlines(
     ymin_arr = np.broadcast_to(np.asarray(ymin, dtype=np.float32), x_arr.shape)
     ymax_arr = np.broadcast_to(np.asarray(ymax, dtype=np.float32), x_arr.shape)
     colors = _styled_default(_get_or_create_plot(), colors, "k", role="ink")
-    artists = []
-    for idx, (xx, y0, y1) in enumerate(zip(x_arr, ymin_arr, ymax_arr)):
-        artists.extend(
-            plot(
-                [xx, xx],
-                [y0, y1],
-                color=colors,
-                linestyle=linestyles,
-                linewidth=linewidth,
-                label=label if idx == 0 else None,
-            )
-        )
-        artists[-1].metadata["artist"] = "vline"
-    return artists
+    ends = np.stack([np.stack([x_arr, ymin_arr], -1), np.stack([x_arr, ymax_arr], -1)], -2)
+    return _add_segments(ends.reshape(-1, 2, 2), "vline", colors, linestyles, linewidth, label)
 
 
 def axhline(
@@ -12892,7 +12896,7 @@ def _pcolor_impl(func: str, args: tuple, kwargs: dict):
     # Four colour rows per finite cell, each carrying that cell's value. NaN cells were
     # dropped from the geometry, so only the finite values are painted.
     _paint_patch_mappable(layer, np.repeat(values[finite], 4), cmap, norm, vmin, vmax, alpha)
-    layer.metadata.update({"artist": func, "cvalues": values})
+    layer.metadata.update({"artist": func, "cvalues": values, "grid": (ny, nx)})
     _set_dirty(plot_obj)
     return _set_current_mappable(layer)
 
@@ -13333,7 +13337,7 @@ def errorbar(
     err_color = ecolor if ecolor is not None else data_color
     artists: list = []
 
-    def _bars(err, dep, indep, lo_flags, hi_flags, bar_func, cap_func, caret_lo, caret_hi):
+    def _bars(err, dep, indep, lo_flags, hi_flags, bar_func, caret_lo, caret_hi):
         """One axis's worth of bars, caps and limit carets.
 
         Written once and called twice with the roles of x and y exchanged: the geometry is
@@ -13356,26 +13360,33 @@ def errorbar(
         low = dep - lower_err * (~lo_flags)
         high = dep + upper_err * (~hi_flags)
 
-        for i in np.nonzero(every)[0]:
-            artists.extend(
-                bar_func(indep[i], low[i], high[i], colors=err_color, linewidth=elinewidth)
+        # Three segments a point, in drawing order: the bar, the cap at its lower end, the cap
+        # at its upper one. Only ends with no limit flag get a cap; a limit end is marked by
+        # its caret instead, which is what says "this bound is open".
+        at, lo, hi = indep[every], low[every], high[every]
+        left, right = at - capsize, at + capsize
+        along = np.stack([[at, at], [left, right], [left, right]])  # (segment, end, point)
+        across = np.stack([[lo, hi], [lo, lo], [hi, hi]])
+        drawn = np.stack(
+            [
+                np.ones(len(at), bool),
+                (capsize != 0) & ~lo_flags[every],
+                (capsize != 0) & ~hi_flags[every],
+            ]
+        ).T
+        upright = bar_func is vlines
+        segments = np.stack([along, across] if upright else [across, along], axis=-1)
+        names = np.array(["vline", "hline", "hline"] if upright else ["hline", "vline", "vline"])
+        color = _styled_default(_get_or_create_plot(), err_color, "k", role="ink")
+        artists.extend(
+            _add_segments(
+                segments.transpose(2, 0, 1, 3)[drawn],
+                np.broadcast_to(names, drawn.shape)[drawn].tolist(),
+                color,
+                "-",
+                np.broadcast_to([elinewidth, cap_lw, cap_lw], drawn.shape)[drawn],
             )
-            if capsize:
-                # Only points with no limit flag get a pair of caps; a limit end is marked
-                # by its caret instead, which is what says "this bound is open".
-                ends = [
-                    e for e, flag in ((low[i], lo_flags[i]), (high[i], hi_flags[i])) if not flag
-                ]
-                if ends:
-                    artists.extend(
-                        cap_func(
-                            ends,
-                            indep[i] - capsize,
-                            indep[i] + capsize,
-                            colors=err_color,
-                            linewidth=cap_lw,
-                        )
-                    )
+        )
         for flags, ends, caret in ((lo_flags, high, caret_lo), (hi_flags, low, caret_hi)):
             sel = flags & every
             if sel.any():
@@ -13391,9 +13402,9 @@ def errorbar(
     if barsabove:
         _data_layer()
     if yerr is not None:
-        _bars(yerr, y_arr, x_arr, lolims, uplims, vlines, hlines, "^", "v")
+        _bars(yerr, y_arr, x_arr, lolims, uplims, vlines, "^", "v")
     if xerr is not None:
-        _bars(xerr, x_arr, y_arr, xlolims, xuplims, hlines, vlines, ">", "<")
+        _bars(xerr, x_arr, y_arr, xlolims, xuplims, hlines, ">", "<")
     if not barsabove:
         _data_layer()
 
