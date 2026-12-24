@@ -433,6 +433,52 @@ def _segment_runs(segments: np.ndarray) -> list:
     return runs
 
 
+def _add_line(ax: object, line: object) -> None:
+    """``ax.plot`` for a line that is already built: added, measured, autoscale asked for.
+
+    ``plot`` also parses a format string, a colour cycle and unit converters. A figure made of
+    thousands of short lines (error bars, stems, contours) spends its export there.
+    """
+    ax.add_line(line)
+    getattr(ax, "_request_autoscale_view", ax.autoscale_view)()
+
+
+def _add_polygon(ax: object, patch: object, vertices: np.ndarray) -> None:
+    """``ax.add_patch`` for a straight-edged polygon in data units.
+
+    ``add_patch`` finds a patch's extent by searching each of its edges, as a Bezier curve, for
+    interior extrema. Straight edges have none: the corners are the extent.
+    """
+    corners = np.asarray(vertices, dtype=float)
+    if not np.isfinite(corners).all():
+        ax.add_patch(patch)  # how a gap in the outline is measured is matplotlib's business
+        return
+    ax.add_artist(patch)
+    ax.update_datalim(corners)
+
+
+def _set_polygons(collection: object, polygons: np.ndarray) -> None:
+    """``PolyCollection.set_verts`` for ``(N, M, 2)`` finite-or-not polygons, all closed.
+
+    A ``pcolormesh`` or a filled band is hundreds of thousands of triangles that share one list
+    of path codes. ``set_verts`` validates each as if it stood alone, which took twice as long
+    as drawing them.
+    """
+    from matplotlib.path import Path as MplPath
+
+    build = getattr(MplPath, "_fast_from_codes_and_verts", None)
+    if build is None or len(polygons) == 0:  # pragma: no cover - a matplotlib without it
+        collection.set_verts(polygons)
+        return
+    closed = np.concatenate((polygons, polygons[:, :1]), axis=1).astype(float)
+    codes = np.full(closed.shape[1], MplPath.LINETO, dtype=MplPath.code_type)
+    codes[0], codes[-1] = MplPath.MOVETO, MplPath.CLOSEPOLY
+    template = MplPath(closed[0], codes)
+    # Set directly: ``PolyCollection.set_paths`` *is* ``set_verts``.
+    collection._paths = [build(outline, codes, template) for outline in closed]
+    collection.stale = True
+
+
 def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> None:
     """Draw one panel's layers into ``ax``.
 
@@ -445,6 +491,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
     caller that only has layers still works: the lookups below degrade to the per-layer
     ``metadata`` values, which is what a layer carries when SSAO was set on the layer itself.
     """
+    from matplotlib.lines import Line2D
     from matplotlib.patches import Polygon
 
     from ..core.camera3d import SYSTEM_3D_ARTISTS
@@ -500,22 +547,31 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
             # a plain Line3D always lands under a surface; a zorder above anything it
             # assigns is what puts the line on top here too.
             overlay = not getattr(layer.style, "depth_test", True)
+            from mpl_toolkits.mplot3d.art3d import line_2d_to_3d
+
             # The layer holds segments (pairs of points); a 3-D curve is a run of segments
             # that each start where the last ended. One ``plot`` per run, as matplotlib draws
             # a 3-D line -- not one per segment, which made a 1,600-point trajectory 1,600
             # artists per frame and an animation of it minutes long.
-            for idx, run in enumerate(_segment_runs(verts)):
-                (line,) = ax.plot(
+            had_data = ax.has_data()
+            runs = _segment_runs(verts)
+            for idx, run in enumerate(runs):
+                line = Line2D(
                     run[:, 0],
                     run[:, 1],
-                    run[:, 2],
                     color=color,
                     linewidth=line_width,
                     label=_legend_label(layer) if idx == 0 else None,
                 )
+                line_2d_to_3d(line, zs=run[:, 2])
+                ax.add_line(line)
                 _apply_outline(line, layer.style, line_width)
                 if overlay:
                     line.set_zorder(_OVERLAY_ZORDER)
+            if runs:
+                # The box is refitted once for the layer. ``ax.plot`` refits it per line, which
+                # for the edges of a ``bar3d`` was most of the export.
+                ax.auto_scale_xyz(*np.concatenate(runs).T, had_data)
             continue
         if layer.layer_type in {"mesh3d", "bars3d"} and layer.vertices is not None:
             verts = layer.vertices
@@ -696,13 +752,14 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                     _apply_outline(quiver, layer.style)
             else:
                 pts = layer.pts
-                (line,) = ax.plot(
+                line = Line2D(
                     pts[:, 0],
                     pts[:, 1],
                     color=_rgba(layer.style.color),
                     linewidth=layer.style.line_width,
                     label=_legend_label(layer),
                 )
+                _add_line(ax, line)
                 _apply_outline(line, layer.style, layer.style.line_width)
         elif layer.layer_type == "patch" and layer.metadata.get("artist_group") == "quiver":
             pass  # arrowheads handled by ax.quiver() above — skip raw triangles
@@ -746,7 +803,7 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                 )
                 if not layer.metadata.get("edge_as_outline"):
                     _apply_outline(patch, layer.style, layer.style.line_width)
-                ax.add_patch(patch)
+                _add_polygon(ax, patch, layer.vertices)
             elif layer.indices is not None and getattr(layer, "mode", "strip") == "triangles":
                 from matplotlib.collections import PolyCollection
 
@@ -815,11 +872,12 @@ def _draw_layers(ax: object, layers, has_3d: bool, engine: object = None) -> Non
                         continue
                     collection_style = dict(edgecolors=[fc], linewidths=0.6)
                 coll = PolyCollection(
-                    polys,
+                    [],
                     facecolors=face_colors,
                     label=_legend_label(layer),
                     **collection_style,
                 )
+                _set_polygons(coll, polys)
                 if outline_segments is not None and len(outline_segments):
                     from matplotlib.collections import LineCollection
 
@@ -2055,7 +2113,8 @@ def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FON
     canvas = getattr(fig, "canvas", None)
     if canvas is None or not hasattr(canvas, "get_renderer"):
         return
-    fig.canvas.draw()
+    # A layout pass: everything a draw does except painting. Nobody looks at these pixels.
+    fig.draw_without_rendering()
     fig_width_px = fig.get_size_inches()[0] * fig.dpi
     margin_px = fig_width_px * 0.015
     # The title is centered on the *axes* (matplotlib's default title x=0.5 is in axes,
@@ -2099,7 +2158,7 @@ def _autosize_title(fig: object, ax: object, min_fontsize: float = TITLE_MIN_FON
         title.set_fontsize(max(title.get_fontsize() * 0.9, min_fontsize))
         shrunk = True
     if shrunk:
-        fig.canvas.draw()  # once, so whatever reads the figure next sees the final layout
+        fig.draw_without_rendering()  # once, so whatever reads the figure next sees the final layout
 
 
 def _reapply_pinned_limits(ax: object, has_3d: bool, engine: object) -> None:
