@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from ..core.layers import BaseLayer
 
 from ..renderers.axis import AxisRenderer
+from ..renderers.batch import LayerBatcher
 from ..renderers.fractal import FractalRenderer
 from ..renderers.geometry3d import Geometry3DRenderer
 from ..renderers.line_family import LineFamilyRenderer
@@ -54,6 +55,9 @@ class RendererManager:
     and dispatching to specialized primitive renderers.
     """
 
+    #: Joins runs of small layers into one draw call; None until there is a GL context.
+    batcher: Optional[LayerBatcher] = None
+
     def __init__(self, plot: GPULinePlot) -> None:
         self.plot = plot
         self.options = plot.options
@@ -91,6 +95,8 @@ class RendererManager:
         # are computed per screen fragment every frame, so it re-detailes as the camera
         # zooms. See ``renderers/fractal.py``.
         self.renderers["fractal"] = FractalRenderer(self.options)
+        # A new one with every context, like the renderers: its buffers live there.
+        self.batcher = LayerBatcher(self.options, self.renderers)
         initialized = set()
         for renderer in self.renderers.values():
             if id(renderer) in initialized:
@@ -189,35 +195,33 @@ class RendererManager:
         #   4. axis3d   — bounding-box wireframe always on top
         from ..core.layers import Layer3D
 
-        def _is_user_overlay(layer: BaseLayer) -> bool:
-            return isinstance(layer, Layer3D) and not layer.style.depth_test
-
-        floor_layers = [
-            layer for layer in sorted_layers if layer.metadata.get("artist") == "floor3d"
-        ]
-        axis_layers = [layer for layer in sorted_layers if layer.metadata.get("artist") == "axis3d"]
-        overlay_layers = [
-            layer
-            for layer in sorted_layers
-            if _is_user_overlay(layer) and layer.metadata.get("artist") not in ("floor3d", "axis3d")
-        ]
-        data_layers = self._order_by_opacity(
-            [
-                layer
-                for layer in sorted_layers
-                if layer.metadata.get("artist") not in ("floor3d", "axis3d")
-                and not _is_user_overlay(layer)
-            ]
-        )
-
+        floor_layers: List[BaseLayer] = []
+        axis_layers: List[BaseLayer] = []
+        overlay_layers: List[BaseLayer] = []
+        data_layers: List[BaseLayer] = []
         # Pre-count types for colourmap normalisation (data layers only)
-        type_totals = {}
-        for layer in data_layers:
-            type_totals[layer.layer_type] = type_totals.get(layer.layer_type, 0) + 1
+        type_totals: Dict[str, int] = {}
+        for layer in sorted_layers:
+            artist = layer.metadata.get("artist")
+            if artist == "floor3d":
+                floor_layers.append(layer)
+            elif artist == "axis3d":
+                axis_layers.append(layer)
+            elif isinstance(layer, Layer3D) and not layer.style.depth_test:
+                overlay_layers.append(layer)
+            else:
+                data_layers.append(layer)
+                type_totals[layer.layer_type] = type_totals.get(layer.layer_type, 0) + 1
+        data_layers = self._order_by_opacity(data_layers)
 
         def _draw_batch(batch: list) -> None:
             type_counters = {}
-            for layer in batch:
+            for layer in batch if self.batcher is None else self.batcher.parts(batch):
+                if not hasattr(layer, "layer_type"):  # a run of layers that draw as one
+                    self.batcher.draw(layer, context)
+                    counted = type_counters.get(layer.kind, 0)
+                    type_counters[layer.kind] = counted + len(layer.layers)
+                    continue
                 total = type_totals.get(layer.layer_type, 1)
                 current = type_counters.get(layer.layer_type, 0)
                 id_norm = float(current) / float(max(1, total - 1)) if total > 1 else 0.5

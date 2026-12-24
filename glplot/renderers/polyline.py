@@ -354,6 +354,8 @@ class PolylineRenderer:
         ``("stride", k)``, every k-th point, for a line whose overlaps show.
         Both change only when the zoom crosses an octave, so panning uploads nothing.
         """
+        if getattr(layer, "never_reduced", False):
+            return None  # many short lines in one buffer (``renderers.batch``), not one long one
         if solid and (not ctx.moving or layer._gl.draws < 2):
             return None
         stride = self._lod_stride(layer, ctx)

@@ -151,14 +151,14 @@ class TestBoundarySegments:
 
 class TestPatchEdges:
     def test_fill_between_edge_is_one_outline_and_the_triangles_are_not_stroked(self):
-        from matplotlib.collections import LineCollection, PolyCollection
+        from matplotlib.collections import LineCollection
 
         fig, ax = gplt.subplots()
         ax.fill_between(X, np.sin(X), 0, edgecolor="k", linewidth=2)
         axes = export(fig).axes[0]
-        (fill,) = [c for c in axes.collections if isinstance(c, PolyCollection)]
+        (fill,) = axes.patches
         (outline,) = [c for c in axes.collections if isinstance(c, LineCollection)]
-        assert float(fill.get_linewidth()[0]) == 0.0
+        assert fill.get_edgecolor()[3] == 0.0
         assert float(outline.get_linewidth()[0]) == 2.0
         # the outline of a band under a curve is far fewer segments than its triangles' edges
         assert len(outline.get_segments()) < 3 * (len(X) - 1)

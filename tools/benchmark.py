@@ -68,6 +68,11 @@ CASES = {
     "bar 3k": lambda: gplt.bar(np.arange(3000), np.abs(_A[:3000])),
     "errorbar 2k": lambda: gplt.errorbar(_X[:2000], _NOISY[:2000], yerr=0.1, capsize=2),
     "stem 2k": lambda: gplt.stem(np.arange(2000), _A[:2000]),
+    "acorr 100k": lambda: gplt.acorr(_NOISY[:100_000], maxlags=100),
+    "fill_between 100k": lambda: gplt.fill_between(
+        _X[:100_000], _NOISY[:100_000], _NOISY[:100_000] + 1, alpha=0.4
+    ),
+    "specgram": lambda: gplt.specgram(_NOISY[:100_000], NFFT=512, Fs=100),
     "pcolormesh 300x300": lambda: gplt.pcolormesh(_GX, _GY, _FIELD),
     "surface 150x150": lambda: gplt.plot_surface(_GX[::2, ::2], _GY[::2, ::2], _FIELD[::2, ::2]),
     "bar3d 625": bar3d,

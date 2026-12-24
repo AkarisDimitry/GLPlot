@@ -31,7 +31,26 @@ for public releases.
   - `savefig` of a scatter with per-point colours leaves out the markers that end up wholly under later opaque
     ones: 3 million points at the default size take 1.3 s instead of 33. Markers under about `s=4`, and translucent
     ones, gain nothing.
+- **Every other kind of plot.** Layers are still one per bar, stem or error bar, and drawn together:
+  - Live, a run of small layers is one draw call. A frame of 20,000 bars takes 16 ms instead of 194, 10,000 stems 9
+    instead of 146, 3,000 outlined bars 4 instead of 119; the picture is the same, pixel for pixel.
+  - The panels submit only the layer rows in view, and opening them on a figure of 20,000 lines no longer freezes the
+    window for 12 seconds.
+  - `savefig` of bars, stems, `vlines`, error bars and `bar3d` is 5 to 14 times faster with the same pixels.
+  - `errorbar` builds three times faster, `fill_between` and `stackplot` twenty times, and `acorr`/`xcorr` work
+    out only the lags asked for (100,000 samples: 40 ms instead of 6 s).
 - `tools/benchmark.py` times building and exporting typical figures, and checks that the pixels did not change.
+
+### Fixed
+
+These exports change, towards the picture on screen, and are 10 to 40 times faster:
+
+- A translucent `fill_between` or `stackplot` was exported triangle by triangle, which antialiased every inner side
+  twice: faint stripes on a short series, and a wrong colour on a long one (off by 26 levels in 255 at 100,000 points,
+  now by 1). It is exported as the one shape it is.
+- `pcolormesh` and `pcolor` no longer draw each cell over the edge of its neighbours, nor a diagonal across a translucent
+  cell.
+- `specgram` was exported as a cloud of pale dots, one per bin. It is an image now, as in matplotlib.
 
 ## [0.3.0] - 2026-11-02
 

@@ -33,7 +33,7 @@ from ..options import DEFAULT_AXIS_MARGINS
 from . import icons, keys, layerops, theme
 from .actions import ActionRegistry
 from .commands import CommandQueue
-from .datasets import DataStore
+from .datasets import DataStore, StoreIndex
 from .history import UndoStack
 from .models import ModelStore
 from .panels.base import Panel
@@ -2656,13 +2656,14 @@ class Workspace:
             return
 
         live_ids = set()
+        index = StoreIndex(self.store.datasets)
         for layer in layers:
             layer_id = getattr(layer, "layer_id", None)
             if layer_id is None:
                 continue
             live_ids.add(layer_id)
             try:
-                self.store.from_layer(layer)
+                self.store.from_layer(layer, index)
             except Exception:  # pragma: no cover - defensive
                 logger.exception("Could not build a dataset for layer %r.", layer_id)
 

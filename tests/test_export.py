@@ -231,16 +231,23 @@ class TestPerVertexColourExport:
         )
         assert n > 1, "hexbin exported as one flat colour -- colormap dropped on savefig"
 
+    @staticmethod
+    def _cell_colours() -> int:
+        from glplot.utils.preview import _build_preview_figure
+
+        (mesh,) = _build_preview_figure(gplt.gcf()).axes[0].collections
+        return len(np.unique(mesh.get_facecolor(), axis=0))
+
     def test_pcolor_exports_per_cell_colours(self):
-        n = self._facecolor_count(lambda: gplt.pcolor(np.arange(30.0).reshape(5, 6)))
-        assert n > 1
+        gplt.pcolor(np.arange(30.0).reshape(5, 6))
+        assert self._cell_colours() == 30
 
     def test_pcolormesh_exports_per_cell_colours(self):
         """``pcolormesh`` tags its patch like ``pcolor`` but used to crash the export outright
         (``KeyError: 'X'``): the export had a branch for an older implementation's metadata."""
         x, y = np.meshgrid(np.arange(6.0), np.arange(5.0))
-        n = self._facecolor_count(lambda: gplt.pcolormesh(x, y, np.arange(30.0).reshape(5, 6)))
-        assert n > 1
+        gplt.pcolormesh(x, y, np.arange(30.0).reshape(5, 6))
+        assert self._cell_colours() == 30
 
     def test_tripcolor_exports_per_face_colours(self):
         rng = np.random.default_rng(0)

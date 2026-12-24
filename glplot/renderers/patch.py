@@ -164,33 +164,37 @@ class PatchRenderer:
         glBindVertexArray(0)
         return GLPatchBuffers(vao, vbo, ebo, cbo)
 
+    def on_axis_scales(self, vertices: np.ndarray) -> np.ndarray:
+        """``vertices`` as the GPU wants them: on the axes' scales.
+
+        ``layer.vertices`` itself is never touched -- it is the Data panel's and CSV export's
+        single source of raw truth -- so a real axis scale transforms a throwaway copy here,
+        at upload time, exactly like scatter.py/polyline.py.
+        """
+        scale_x = getattr(self.options, "axis_scale_x", "linear")
+        scale_y = getattr(self.options, "axis_scale_y", "linear")
+        if scale_x == "linear" and scale_y == "linear":
+            return vertices
+        params_x = getattr(self.options, "axis_scale_params_x", None)
+        params_y = getattr(self.options, "axis_scale_params_y", None)
+        xs, ys = vertices[:, 0], vertices[:, 1]
+        # A patch is a triangle soup, not points/segments: one NaN corner (what a
+        # bar's baseline at 0 would produce under plain log) corrupts the whole
+        # triangle, not just that one vertex the way it harmlessly drops a scatter
+        # point or opens a line gap. symlog/asinh have no such corner (both are
+        # defined at 0), so only "log"/"logit" need the clamp -- see
+        # `glplot.utils.scale.clamp_to_domain` (a no-op for every other mode).
+        xs = _clamp_to_domain(xs, scale_x, params_x)
+        ys = _clamp_to_domain(ys, scale_y, params_y)
+        return np.column_stack(
+            [_scale_forward(xs, scale_x, params_x), _scale_forward(ys, scale_y, params_y)]
+        ).astype(np.float32)
+
     def update_gpu_data(self, layer: PatchLayer, bufs: GLPatchBuffers) -> None:
         if layer.vertices is None or len(layer.vertices) == 0:
             return
 
-        # `layer.vertices` itself is never touched -- it is the Data panel's and CSV
-        # export's single source of raw truth -- so a real axis scale transforms a
-        # throwaway copy here, at upload time, exactly like scatter.py/polyline.py.
-        scale_x = getattr(self.options, "axis_scale_x", "linear")
-        scale_y = getattr(self.options, "axis_scale_y", "linear")
-        if scale_x == "linear" and scale_y == "linear":
-            gpu_vertices = layer.vertices
-        else:
-            params_x = getattr(self.options, "axis_scale_params_x", None)
-            params_y = getattr(self.options, "axis_scale_params_y", None)
-            xs, ys = layer.vertices[:, 0], layer.vertices[:, 1]
-            # A patch is a triangle soup, not points/segments: one NaN corner (what a
-            # bar's baseline at 0 would produce under plain log) corrupts the whole
-            # triangle, not just that one vertex the way it harmlessly drops a scatter
-            # point or opens a line gap. symlog/asinh have no such corner (both are
-            # defined at 0), so only "log"/"logit" need the clamp -- see
-            # `glplot.utils.scale.clamp_to_domain` (a no-op for every other mode).
-            xs = _clamp_to_domain(xs, scale_x, params_x)
-            ys = _clamp_to_domain(ys, scale_y, params_y)
-            gpu_vertices = np.column_stack(
-                [_scale_forward(xs, scale_x, params_x), _scale_forward(ys, scale_y, params_y)]
-            ).astype(np.float32)
-
+        gpu_vertices = self.on_axis_scales(layer.vertices)
         glBindBuffer(GL_ARRAY_BUFFER, bufs.vbo)
         glBufferData(GL_ARRAY_BUFFER, gpu_vertices.nbytes, gpu_vertices, GL_STATIC_DRAW)
 
@@ -251,6 +255,30 @@ class PatchRenderer:
             self._issue_draw(layer, mode)
 
         glBindVertexArray(0)
+        glUseProgram(0)
+
+    def draw_joined(
+        self, layer: PatchLayer, vao: int, count: int, outlined: bool, ctx: RenderContext
+    ) -> None:
+        """Draw many small patches from one buffer (:mod:`glplot.renderers.batch`).
+
+        ``layer`` is any one of them: what they do not share -- corners, fill, and for an
+        outlined run which copy a corner belongs to -- is in the buffer.
+        """
+        glUseProgram(self.prog)
+        glUniformMatrix4fv(self.u_mvp, 1, GL_TRUE, ctx.mvp)
+        glUniform4f(self.u_window, *ctx.window_world)
+        overrides = self.options.visual.overrides
+        alpha = ctx.global_alpha * layer.style.alpha * overrides.alpha_multiplier
+        glUniform1f(self.u_alpha, float(alpha))
+        glUniform2f(self.u_offset, *layer.translation)
+        self._push_outline_uniforms(layer, ctx)
+        glUniform1i(self.u_outline_pass, 2 if outlined else 0)
+        glUniform1i(self.u_vertex_color, 1)
+        glBindVertexArray(vao)
+        glDrawArrays(GL_TRIANGLES, 0, count)
+        glBindVertexArray(0)
+        glUniform1i(self.u_outline_pass, 0)
         glUseProgram(0)
 
     # ------------------------------------------------------------------

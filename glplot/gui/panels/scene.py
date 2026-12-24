@@ -121,6 +121,8 @@ _ALPHA_DEAD_TYPES = frozenset({"text"})
 
 _ROW_ICON_SIZE = 18.0
 _CHIP_SIZE = 16.0
+#: A list this long or shorter submits every row; a longer one only those in view.
+_LIST_ALL_ROWS = 60
 _ALPHA_WIDTH = 44.0
 #: Height reserved below the layer list for the inspector, by open/closed state.
 _INSPECTOR_OPEN_H = 208.0
@@ -294,6 +296,8 @@ class ScenePanel(Panel):
         super().__init__(ws)
         # Inline rename state. Only one row can be renaming at a time.
         self._rename_id: Optional[int] = None
+        #: The row being dragged, kept alive while it is scrolled out of view.
+        self._dragged_id: Optional[int] = None
         self._rename_buf: str = ""
         self._focus_rename: bool = False
         # Isolate/solo state: the soloed layer and the visibility to restore on exit.
@@ -418,14 +422,56 @@ class ScenePanel(Panel):
         if child_visible:
             draggable = not self._filter.strip()
             show_z = layerops.zorder_is_authoritative(self.plot)
-            for row, layer in enumerate(rows):
-                moved = self._draw_layer_row(layer, row, rows, draggable, show_z)
-                if moved is not None:
-                    to_move = moved
+            pitch = self._row_pitch()
+            following = 0
+            for start, stop in self._rows_in_view(rows, pitch):
+                self._skip_rows(start - following, pitch)
+                for row in range(start, stop):
+                    moved = self._draw_layer_row(rows[row], row, rows, draggable, show_z)
+                    if moved is not None:
+                        to_move = moved
+                following = stop
+            self._skip_rows(len(rows) - following, pitch)
         imgui.end_child()
 
         if to_move is not None:
             self._move_layer(*to_move)
+
+    @staticmethod
+    def _row_pitch() -> float:
+        """Distance from one row to the next. Every row holds a framed text line and icons."""
+        return max(imgui.get_frame_height(), _ROW_ICON_SIZE) + imgui.get_style().item_spacing.y
+
+    @staticmethod
+    def _skip_rows(count: int, pitch: float) -> None:
+        """Leave the room ``count`` rows would take, so the scroll bar and the rest stay put."""
+        if count > 0:
+            imgui.dummy((0.0, count * pitch - imgui.get_style().item_spacing.y))
+
+    def _rows_in_view(self, rows: Sequence[Any], pitch: float) -> List[Tuple[int, int]]:
+        """``(start, stop)`` ranges of the rows to submit this frame, in order.
+
+        A row off screen costs as much as one on it, and a bar chart has one per bar. The row
+        being renamed or dragged is submitted wherever it is: imgui lets go of a widget that
+        misses a frame.
+        """
+        total = len(rows)
+        if total <= _LIST_ALL_ROWS:
+            return [(0, total)]
+        top = imgui.get_scroll_y() - imgui.get_cursor_pos_y()
+        shown = int(imgui.get_window_height() // pitch) + 4
+        # Not past the end: a list that has just shrunk reports its old scroll for a frame.
+        first = max(min(int(top // pitch) - 1, total - shown), 0)
+        last = min(first + shown, total)
+        ranges = [(first, last)]
+        if imgui.get_drag_drop_payload_py_id() is None:
+            self._dragged_id = None
+        held = {self._rename_id, self._dragged_id} - {None}
+        if held:
+            for row, layer in enumerate(rows):
+                if layer.layer_id in held and not first <= row < last:
+                    ranges.append((row, row + 1))
+        return sorted(ranges)
 
     def _draw_layer_row(
         self,
@@ -617,6 +663,7 @@ class ScenePanel(Panel):
 
         if imgui.begin_drag_drop_source():
             imgui.set_drag_drop_payload_py_id(_DND_TYPE, layer.layer_id)
+            self._dragged_id = layer.layer_id
             imgui.text(f"Moving {_display_label(layer)}...")
             imgui.end_drag_drop_source()
 

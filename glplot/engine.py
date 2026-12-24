@@ -5,7 +5,7 @@ import math
 import sys
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import glfw
 import numpy as np
@@ -1515,6 +1515,33 @@ class GPULinePlot:
         self.scene.strips.append(StripDataset(pts=pts, color=color))
         self.frame.dirty_scene = True
 
+    def add_line_strips(
+        self,
+        lines: np.ndarray,
+        color: Tuple[float, float, float, float],
+        widths: Sequence[float],
+        label: Optional[str] = None,
+    ) -> List[PolylineLayer]:
+        """:meth:`add_line_strip` for each line of ``lines``, an ``(M, K, 2)`` float32 array.
+
+        Returns the new layers. ``label`` goes to the first.
+        """
+        scene = self.scene
+        first = len(scene.layers)
+        layers = []
+        for i, (pts, width) in enumerate(zip(lines, widths)):
+            named = label if i == 0 else None
+            layer = PolylineLayer(
+                pts=pts, color=color, width=width, label=named or f"Polyline {first + i}"
+            )
+            if not named:
+                layer.metadata["auto_label"] = True
+            layers.append(layer)
+        scene.layers.extend(layers)
+        scene.strips.extend(StripDataset(pts=layer.pts, color=color) for layer in layers)
+        self.frame.dirty_scene = True
+        return layers
+
     def add_patch(
         self,
         vertices: np.ndarray,
@@ -2287,6 +2314,16 @@ class GPULinePlot:
 
         if self.scene.lines.count > 0:
             self.exact_renderer.upload(self.scene.lines)
+
+    def _prepare_picking(self) -> None:
+        """Give each layer the buffers the pick pass draws it from.
+
+        A layer drawn as part of a run (``renderers.batch``) has none of its own until
+        somebody points at it.
+        """
+        batcher = getattr(self.renderer_manager, "batcher", None)
+        if batcher is not None:
+            batcher.give_buffers(self.scene.layers)
 
     def _reset_layer_gl_state(self) -> None:
         """Forget context-owned layer handles and request a fresh GPU upload.
@@ -3232,6 +3269,7 @@ class GPULinePlot:
         # The pick target must hold the CURRENT view before it is read back --
         # the deferred pass may never have run for this view, or may hold an
         # older one. Same order as _run_picking_pass: draw, then read.
+        self._prepare_picking()
         self.picking.draw_pick_scene(self.scene, self.exact_renderer.buffers, mvp, window)
         hits = self.picking.pick_rect_readback(
             px * dpr_x, py * dpr_y, mx * dpr_x, my * dpr_y, self.scene
@@ -3625,6 +3663,7 @@ class GPULinePlot:
         py = my * dpr_y
 
         # 1. Render scene to picking buffer
+        self._prepare_picking()
         self.picking.draw_pick_scene(self.scene, self.exact_renderer.buffers, mvp, window)
 
         # 2. Read back hit result at cursor (in pixel coords)
