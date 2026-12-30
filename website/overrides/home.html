@@ -1,0 +1,52 @@
+{% extends "main.html" %}
+{% block hero %}
+<section class="gp-hero">
+  <canvas class="gp-network" aria-hidden="true"></canvas>
+  <div class="gp-hero-inner">
+    <div class="gp-hero-copy">
+      <img class="gp-hero-logo" src="{{ 'assets/brand/logo.svg' | url }}" alt="GLPlot">
+      <div class="gp-eyebrow"><span></span> GPU-ACCELERATED SCIENTIFIC VISUALIZATION</div>
+      <h1>See the whole dataset.<br>Explore in real time.<br>Follow the science.</h1>
+      <p>Interactive Python plots for millions of points, dense line ensembles and large 3D scenes. Explore complex data with a familiar Matplotlib-like interface and GPU rendering.</p>
+      <div class="gp-actions">
+        <a class="gp-button gp-primary" href="{{ 'tutorials/quickstart/' | url }}">Make your first plot</a>
+        <a class="gp-button gp-outline" href="{{ 'tutorials/' | url }}">Find your example <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="gp-install"><span aria-hidden="true">$</span><code>pip install glplot</code><button class="gp-copy" type="button" data-copy="pip install glplot">Copy</button></div>
+      <div class="gp-network-hint"><span aria-hidden="true">⌘</span> Move to connect · click to ripple</div>
+    </div>
+    <div class="gp-demo" data-galaxy data-source="{{ 'assets/media/galaxy.json' | url }}">
+      <div class="gp-demo-top">
+        <h2>Explore a spiral galaxy.</h2>
+        <div class="gp-tabs" role="tablist" aria-label="Galaxy view">
+          <button role="tab" id="render-tab" aria-controls="render-panel" aria-selected="true" data-tab="render">GLPlot render</button>
+          <button role="tab" id="explorer-tab" aria-controls="explorer-panel" aria-selected="false" data-tab="explorer" tabindex="-1">Interactive 3D</button>
+        </div>
+      </div>
+      <p class="gp-demo-subtitle">6,500 stars · synthetic two-armed spiral galaxy</p>
+      <div class="gp-demo-stage">
+        <div role="tabpanel" id="render-panel" aria-labelledby="render-tab" data-panel="render">
+          <span class="gp-render-label">GLPLOT · 3D SCATTER</span>
+          <video muted loop playsinline autoplay controls preload="metadata" poster="{{ 'assets/media/galaxy-clean.webp' | url }}">
+            <source src="{{ 'assets/media/galaxy-clean.mp4' | url }}" type="video/mp4">
+          </video>
+        </div>
+        <div role="tabpanel" id="explorer-panel" aria-labelledby="explorer-tab" data-panel="explorer" hidden>
+          <canvas class="gp-galaxy-canvas" tabindex="0" aria-label="3D galaxy model. Drag or arrow keys to rotate, scroll to zoom."></canvas>
+          <div class="gp-canvas-controls"><span data-galaxy-status>Loading stars…</span><button type="button" data-reset-galaxy>Reset view</button></div>
+        </div>
+      </div>
+      <p class="gp-demo-caption">Fixed star positions, orbiting camera. A clean GLPlot export and an interactive browser view of the same model.</p>
+      <div class="gp-demo-footer"><span>GLPlot gallery · Synthetic data</span><a href="https://github.com/AkarisDimitry/GLPlot/blob/main/examples/gallery/animations/09_rotating_3d_starfield.py">Run this example ↗</a></div>
+    </div>
+  </div>
+</section>
+{% endblock %}
+{% block site_nav %}
+  {{ super() }}
+{% endblock %}
+{% block container %}
+  <div class="md-content gp-home-main" data-md-component="content">
+    <article class="md-content__inner md-typeset">{{ page.content }}</article>
+  </div>
+{% endblock %}

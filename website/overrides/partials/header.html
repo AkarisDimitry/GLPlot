@@ -1,0 +1,30 @@
+<header class="md-header gp-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Site navigation">
+    <label class="md-header__button md-icon gp-menu-button" for="__drawer" aria-label="Open navigation">
+      {% include ".icons/material/menu.svg" %}
+    </label>
+    <a class="gp-brand" href="{{ nav.homepage.url | url }}" aria-label="GLPlot home">
+      <img src="{{ 'assets/brand/mark.svg' | url }}" alt="" width="38" height="38">
+      <strong>GLPlot</strong>
+    </a>
+    <div class="gp-header-links">
+      {% for item in nav.items %}
+        {% set first = item %}
+        {% if item.is_section %}{% set first = item.children[0] %}{% endif %}
+        <a href="{{ first.url | url }}" class="{% if item.active %}gp-active{% endif %}" {% if item.active %}aria-current="true"{% endif %}>{{ item.title }}</a>
+      {% endfor %}
+    </div>
+    <div class="gp-header-spacer"></div>
+    <div class="gp-header-tools">
+      {% include "partials/palette.html" %}
+      {% include "partials/javascripts/palette.html" %}
+      <button class="gp-read" type="button" aria-pressed="false" title="Use standard headings and reduce motion">
+        {% include ".icons/material/tune.svg" %}<span>Read</span>
+      </button>
+      <label class="md-header__button md-icon" for="__search" aria-label="Open search">
+        {% include ".icons/material/magnify.svg" %}
+      </label>
+      {% include "partials/search.html" %}
+    </div>
+  </nav>
+</header>

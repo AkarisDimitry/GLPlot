@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 456 112" role="img" aria-labelledby="title">
+  <title id="title">GLPlot</title>
+  <g fill="none" stroke="#c6b4ff" stroke-width="13" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M72 25a38 38 0 1 0 0 62V56H45"/>
+    <path d="M99 19v74h46"/>
+  </g>
+  <g fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M169 93V20h30c41 0 41 44 0 44h-30"/>
+    <path d="M254 19v74"/>
+    <ellipse cx="304" cy="66" rx="27" ry="28"/>
+    <path d="M351 29v48q0 17 18 17h9M334 40h47"/>
+  </g>
+  <path d="m386 64 15-19 18 12 23-37" fill="none" stroke="#c6b4ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="442" cy="20" r="5" fill="#c6b4ff"/>
+</svg>

@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block tabs %}{% endblock %}
+{% block container %}
+  <div class="md-content gp-document" data-md-component="content">
+    <div class="gp-document-pattern" aria-hidden="true"></div>
+    {% if "navigation.path" in features %}{% include "partials/path.html" %}{% endif %}
+    <article class="md-content__inner md-typeset">{% include "partials/content.html" %}</article>
+  </div>
+{% endblock %}
+{% block footer %}
+  {% include "partials/footer.html" %}
+  <div class="gp-footer">
+    <a href="{{ nav.homepage.url | url }}" class="gp-brand"><img src="{{ 'assets/brand/mark.svg' | url }}" width="34" height="34" alt=""> GLPlot</a>
+    <span>GPU-accelerated scientific visualization · MIT License</span>
+    <a href="https://github.com/AkarisDimitry/GLPlot">GitHub ↗</a>
+    <a href="https://pypi.org/project/glplot/">PyPI ↗</a>
+  </div>
+{% endblock %}

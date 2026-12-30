@@ -1,0 +1,84 @@
+site_name: GLPlot
+site_url: https://akarisdimitry.github.io/GLPlot/
+site_description: GPU-accelerated scientific visualization for Python
+copyright: GLPlot · MIT License
+theme:
+  name: material
+  custom_dir: overrides
+  logo: assets/brand/mark.svg
+  favicon: assets/brand/mark.svg
+  font: false
+  palette:
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+  features:
+    - navigation.tabs
+    - navigation.indexes
+    - navigation.path
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+plugins:
+  - search
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight
+  - tables
+  - toc:
+      permalink: true
+extra_css:
+  - assets/brand.css
+extra_javascript:
+  - assets/site.js
+nav:
+  - Home: index.md
+  - Science:
+      - science/index.md
+      - Linked density: science/linked-density.md
+      - Scientific workloads: science/workloads.md
+  - Tutorials:
+      - tutorials/index.md
+      - Getting started: tutorials/quickstart.md
+      - Curves and scatter: tutorials/2d.md
+      - Dense ensembles: tutorials/density.md
+      - 3D visualization: tutorials/3d.md
+      - Animation: tutorials/animation.md
+      - Styles and export: tutorials/styles.md
+  - API:
+      - api/index.md
+      - Figures and layout: api/figures.md
+      - Plotting and density: api/plotting.md
+      - Three-dimensional plots: api/3d.md
+      - Controls and output: api/controls.md
+  - AI & agents:
+      - agents/index.md
+      - Configure MCP: agents/mcp.md
+  - Tools:
+      - tools/index.md
+      - Plot playground: tools/playground.md
+      - 3D explorer: tools/explorer.md
+  - Research:
+      - research/index.md
+      - Publications: research/publications.md
+      - Evaluation: research/evaluation.md
+  - Help:
+      - help/index.md
+      - Installation: help/installation.md
+      - Troubleshooting: help/troubleshooting.md
+      - Contributing: help/contributing.md
